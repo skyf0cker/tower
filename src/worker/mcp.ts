@@ -30,6 +30,7 @@ import {
 import {
   buildStashGlobalSection,
   buildSurgeGeneralSection,
+  buildSurgeHostSection,
   clashProxyToSurgeRhs,
   compileSingleNodePreview,
   compileStashYaml,
@@ -95,7 +96,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_platform_state",
     description:
-      "获取 Tower 平台当前配置状态，包括全局清洗设置、客户端全局配置（profile_general：Surge [General] / Stash 顶层与 DNS 配置）、修订版本 revision、节点流水线统计、所有策略组（含匹配节点数）、分流规则列表以及订阅源摘要（敏感 URL/Proxy/Token 默认脱敏）。",
+      "获取 Tower 平台当前配置状态，包括全局清洗设置、客户端全局配置（profile_general：Surge [General] / [Host] 与 Stash 顶层、hosts 及 DNS 配置）、修订版本 revision、节点流水线统计、所有策略组（含匹配节点数）、分流规则列表以及订阅源摘要（敏感 URL/Proxy/Token 默认脱敏）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -452,7 +453,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_settings",
     description:
-      "获取 Tower 当前完整设置，包括节点清洗参数、安全守卫以及客户端全局配置（profile_general：skip_proxy、dns_server、encrypted_dns_server、ipv6、loglevel、测速 URL、managed_interval、surge_general_extra 与 stash 顶层/DNS 配置），并附带当前生效的 Surge [General] 与 Stash 顶层编译结果预览。",
+      "获取 Tower 当前完整设置，包括节点清洗参数、安全守卫以及客户端全局配置（profile_general：skip_proxy、dns_server、encrypted_dns_server、ipv6、loglevel、测速 URL、managed_interval、hosts、surge_general_extra 与 stash 顶层/DNS 配置），并附带当前生效的 Surge [General] / [Host] 与 Stash 顶层（含 hosts 与 dns.nameserver-policy）编译结果预览。",
     inputSchema: {
       type: "object",
       properties: {
@@ -462,7 +463,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
         },
         include_compiled_preview: {
           type: "boolean",
-          description: "是否返回当前生效的 Surge [General] 与 Stash 顶层/DNS 编译结果（默认 true）。",
+          description: "是否返回当前生效的 Surge [General] / [Host] 与 Stash 顶层/DNS/hosts 编译结果（默认 true）。",
         },
       },
     },
@@ -470,7 +471,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "update_settings",
     description:
-      "更新平台节点清洗、安全策略与客户端全局配置（profile_general：Surge #!MANAGED-CONFIG / [General] 与 Stash / Clash.Meta 顶层与 DNS 配置）。所有字段均支持局部合并更新，未传入的字段保持原值；传 reset_profile_general: true 可恢复客户端全局配置默认项。修改清洗参数时会自动重建节点池。",
+      "更新平台节点清洗、安全策略与客户端全局配置（profile_general：Surge #!MANAGED-CONFIG / [General] / [Host] 与 Stash / Clash.Meta 顶层、hosts 及 DNS 配置）。所有字段均支持局部合并更新，未传入的字段保持原值；传 reset_profile_general: true 可恢复客户端全局配置默认项（含清空 hosts）。修改清洗参数时会自动重建节点池。",
     inputSchema: {
       type: "object",
       properties: {
@@ -564,6 +565,23 @@ const MCP_TOOLS: McpToolDefinition[] = [
               minimum: 60,
               maximum: 604800,
               description: "Surge #!MANAGED-CONFIG 更新间隔（秒，整数 60~604800，默认 43200 即 12 小时）。",
+            },
+            hosts: {
+              type: "object",
+              additionalProperties: { type: "string" },
+              description:
+                "整体替换域名解析映射（默认 {}，传 {} 清空）。键为域名或通配符（如 '*.byted.org'、'router.lan'），值支持静态 IP（单 IP 或逗号分隔多 IP）/主机名，以及 Surge 'server:<dns>' 语法（例如 {\"*.byted.org\": \"server:10.1.0.2\"}，也支持 'server:10.1.0.2:53'、'server:https://...'、'server:system'、'server:syslib'）。编译行为：Surge 输出至 [Host] 段（<key> = <value>）；Stash 自动将 server:<dns> 剥离前缀（syslib 映射为 system）写入 dns.nameserver-policy，将静态 IP/主机名写入顶层 hosts（多 IP 输出数组；均与 override_yaml 合并且显式 override_yaml 优先）。",
+            },
+            hosts_set: {
+              type: "object",
+              additionalProperties: { type: "string" },
+              description:
+                "增量合并 / upsert 指定域名解析映射，不覆盖已有其它条目。支持静态 IP/主机名与 Surge 'server:<dns>' 语法（例如 {\"*.byted.org\": \"server:10.1.0.2\", \"router.lan\": \"192.168.1.1\"}），编译行为同 hosts。",
+            },
+            hosts_remove: {
+              type: "array",
+              items: { type: "string" },
+              description: "从当前 hosts 映射中删除指定域名 key 列表（精确匹配，不影响其它条目）。",
             },
             surge_general_extra: {
               oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
@@ -2151,6 +2169,7 @@ async function executeTool(
       const includeDefaults = args.include_defaults !== false;
       const includePreview = args.include_compiled_preview !== false;
       const surgeGeneral = includePreview ? buildSurgeGeneralSection(settings.profile_general) : null;
+      const surgeHostLines = includePreview ? buildSurgeHostSection(settings.profile_general) : null;
       const stashGlobal = includePreview ? buildStashGlobalSection(settings.profile_general) : null;
 
       return toolOk({
@@ -2160,12 +2179,14 @@ async function executeTool(
           mcp_token: maskToken(settings.mcp_token),
         },
         ...(includeDefaults ? { defaults: { profile_general: DEFAULT_PROFILE_GENERAL } } : {}),
-        ...(includePreview && surgeGeneral && stashGlobal
+        ...(includePreview && surgeGeneral && surgeHostLines && stashGlobal
           ? {
               effective_preview: {
                 managed_interval: surgeGeneral.managedInterval,
                 surge_general: ["[General]", ...surgeGeneral.lines].join("\n"),
+                surge_host: surgeHostLines.length > 0 ? ["[Host]", ...surgeHostLines].join("\n") : null,
                 stash_global: stashGlobal,
+                stash_global_yaml: stringifyYaml(stashGlobal).trim(),
               },
             }
           : {}),
@@ -2210,6 +2231,7 @@ async function executeTool(
       }
 
       const surgeGeneral = profileGeneralUpdated ? buildSurgeGeneralSection(next.profile_general) : null;
+      const surgeHostLines = profileGeneralUpdated ? buildSurgeHostSection(next.profile_general) : null;
       const stashGlobal = profileGeneralUpdated ? buildStashGlobalSection(next.profile_general) : null;
 
       return toolOk({
@@ -2221,12 +2243,14 @@ async function executeTool(
         profile_general_updated: profileGeneralUpdated,
         node_pool_rebuilt: needsRebuild,
         pipeline: pipelineStats,
-        ...(surgeGeneral && stashGlobal
+        ...(surgeGeneral && surgeHostLines && stashGlobal
           ? {
               effective_preview: {
                 managed_interval: surgeGeneral.managedInterval,
                 surge_general: ["[General]", ...surgeGeneral.lines].join("\n"),
+                surge_host: surgeHostLines.length > 0 ? ["[Host]", ...surgeHostLines].join("\n") : null,
                 stash_global: stashGlobal,
+                stash_global_yaml: stringifyYaml(stashGlobal).trim(),
               },
             }
           : {}),

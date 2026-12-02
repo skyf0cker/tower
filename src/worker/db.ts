@@ -198,6 +198,9 @@ export async function saveSettings(db: D1Database, settings: Partial<TowerSettin
     ? {
         ...base.profile_general,
         ...settings.profile_general,
+        hosts: settings.profile_general.hosts
+          ? { ...settings.profile_general.hosts }
+          : { ...base.profile_general.hosts },
         stash: {
           ...base.profile_general.stash,
           ...(settings.profile_general.stash || {}),

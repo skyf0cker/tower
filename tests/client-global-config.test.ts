@@ -6,8 +6,11 @@ import {
   applyProfileGeneralPatch,
   extractStashDnsNameservers,
   extractStashFakeIpFilterFromSkipProxy,
+  extractStashHostsAndNameserverPolicy,
+  formatHostsText,
   hydrateProfileGeneral,
   makeDefaultProfileGeneral,
+  parseHostsText,
 } from "../src/shared/profileGeneral";
 import type { PolicyGroup, ProxyNode, RoutingRule, TowerSettings } from "../src/shared/types";
 import { getSettings, saveSettings } from "../src/worker/db";
@@ -221,6 +224,7 @@ describe("Compiler backward compatibility with default profile_general", () => {
     assert.ok(
       out.includes("HK Auto = url-test, HK · Std · 01, url=http://cp.cloudflare.com/generate_204, interval=300, tolerance=20")
     );
+    assert.equal(out.includes("[Host]"), false);
   });
 
   it("compiles Stash YAML with exact legacy defaults (no extra keys)", () => {
@@ -239,6 +243,9 @@ describe("Compiler backward compatibility with default profile_general", () => {
     assert.equal(doc.mode, "rule");
     assert.equal(doc["log-level"], "info");
     assert.equal("ipv6" in doc, false);
+    assert.equal("hosts" in doc, false);
+    assert.equal(yaml.includes("hosts:"), false);
+    assert.equal(yaml.includes("nameserver-policy:"), false);
     assert.deepEqual(doc.dns, {
       enable: true,
       "enhanced-mode": "fake-ip",
@@ -719,5 +726,514 @@ describe("MCP tools (get_settings, get_platform_state, update_settings, compile_
     const stateResp = await callMcp(db, "tools/call", { name: "get_platform_state", arguments: {} });
     const stateData = JSON.parse(stateResp.result!.content![0].text) as { settings: TowerSettings };
     assert.deepEqual(stateData.settings.profile_general, DEFAULT_PROFILE_GENERAL);
+  });
+});
+
+describe("profile_general.hosts / Surge [Host] & Stash hosts / nameserver-policy", () => {
+  it("compiles Surge [Host] section between [General] and [Proxy] for DNS servers and static IPs", () => {
+    const patched = applyProfileGeneralPatch(makeDefaultProfileGeneral(), {
+      hosts: {
+        "*.byted.org": "server:10.1.0.2",
+        "*.corp.internal": "server:10.1.0.2:53",
+        "*.doh.internal": "server:https://dns.corp.internal/dns-query",
+        "*.sys.local": "server:syslib",
+        "router.lan": "192.168.1.1",
+        "multi.lan": "10.0.0.1,10.0.0.2",
+        "alias.lan": "localhost",
+      },
+    });
+    assert.equal(patched.ok, true);
+    if (!patched.ok) return;
+
+    const out = compileSurgeProfile({
+      origin: "https://tower.example.com",
+      settings: makeBaseSettings({ profile_general: patched.value }),
+      nodes: SAMPLE_NODES,
+      groups: SAMPLE_GROUPS,
+      rules: SAMPLE_RULES,
+      target: "surge6",
+      enableVless: true,
+    });
+
+    const generalIdx = out.indexOf("[General]");
+    const hostIdx = out.indexOf("[Host]");
+    const proxyIdx = out.indexOf("[Proxy]");
+    assert.ok(generalIdx >= 0 && hostIdx > generalIdx && proxyIdx > hostIdx, "[Host] must appear between [General] and [Proxy]");
+
+    const hostBlock = out.split("[Host]\n")[1].split("\n\n[Proxy]")[0].split("\n");
+    assert.deepEqual(hostBlock, [
+      "*.byted.org = server:10.1.0.2",
+      "*.corp.internal = server:10.1.0.2:53",
+      "*.doh.internal = server:https://dns.corp.internal/dns-query",
+      "*.sys.local = server:syslib",
+      "router.lan = 192.168.1.1",
+      "multi.lan = 10.0.0.1, 10.0.0.2",
+      "alias.lan = localhost",
+    ]);
+  });
+
+  it("compiles Stash server:<dns> -> dns.nameserver-policy and static IPs -> top-level hosts, with override_yaml precedence", () => {
+    const patched = applyProfileGeneralPatch(makeDefaultProfileGeneral(), {
+      hosts: {
+        "*.byted.org": "server:10.1.0.2",
+        "*.port.org": "SERVER:10.1.0.3:53",
+        "*.doh.org": "server:https://dns.corp.internal/dns-query",
+        "*.syslib.local": "server:syslib",
+        "*.system.local": "server:system",
+        "router.lan": "192.168.1.1",
+        "multi.lan": "10.0.0.1, 10.0.0.2",
+        "ipv6.lan": "2001:db8::1",
+        "alias.lan": "localhost",
+      },
+      stash: {
+        override_yaml: [
+          "hosts:",
+          "  router.lan: 192.168.99.1",
+          "  override-only.lan: 192.168.99.9",
+          "dns:",
+          "  nameserver-policy:",
+          '    "*.byted.org": 10.9.9.9',
+          '    "*.override.org": 10.8.8.8',
+        ].join("\n"),
+      },
+    });
+    assert.equal(patched.ok, true);
+    if (!patched.ok) return;
+
+    const yaml = compileStashYaml({
+      origin: "https://tower.example.com",
+      settings: makeBaseSettings({ profile_general: patched.value }),
+      nodes: SAMPLE_NODES,
+      groups: SAMPLE_GROUPS,
+      rules: SAMPLE_RULES,
+    });
+
+    const doc = parseYaml(yaml) as Record<string, unknown>;
+    assert.deepEqual(doc.hosts, {
+      "router.lan": "192.168.99.1", // explicit override_yaml wins
+      "multi.lan": ["10.0.0.1", "10.0.0.2"],
+      "ipv6.lan": "2001:db8::1",
+      "alias.lan": "localhost",
+      "override-only.lan": "192.168.99.9",
+    });
+
+    const dns = doc.dns as Record<string, unknown>;
+    assert.deepEqual(dns["nameserver-policy"], {
+      "*.byted.org": "10.9.9.9", // explicit override_yaml wins
+      "*.port.org": "10.1.0.3:53",
+      "*.doh.org": "https://dns.corp.internal/dns-query",
+      "*.syslib.local": "system", // syslib mapped to system
+      "*.system.local": "system",
+      "*.override.org": "10.8.8.8",
+    });
+
+    // Helper direct verification
+    const extracted = extractStashHostsAndNameserverPolicy({
+      "*.a.com": "server:10.1.0.2",
+      "*.b.com": "server:syslib",
+      "c.lan": "127.0.0.1",
+    });
+    assert.deepEqual(extracted.nameserverPolicy, { "*.a.com": "10.1.0.2", "*.b.com": "system" });
+    assert.deepEqual(extracted.staticHosts, { "c.lan": "127.0.0.1" });
+  });
+
+  it("omits Stash hosts when only server:<dns> entries exist, and omits nameserver-policy when only static hosts exist", () => {
+    const onlyServer = applyProfileGeneralPatch(makeDefaultProfileGeneral(), {
+      hosts: { "*.byted.org": "server:10.1.0.2" },
+    });
+    assert.equal(onlyServer.ok, true);
+    if (!onlyServer.ok) return;
+    const yamlServer = compileStashYaml({
+      origin: "https://tower.example.com",
+      settings: makeBaseSettings({ profile_general: onlyServer.value }),
+      nodes: SAMPLE_NODES,
+      groups: SAMPLE_GROUPS,
+      rules: SAMPLE_RULES,
+    });
+    const docServer = parseYaml(yamlServer) as Record<string, unknown>;
+    assert.equal("hosts" in docServer, false);
+    assert.deepEqual((docServer.dns as Record<string, unknown>)["nameserver-policy"], {
+      "*.byted.org": "10.1.0.2",
+    });
+
+    const onlyStatic = applyProfileGeneralPatch(makeDefaultProfileGeneral(), {
+      hosts: { "router.lan": "192.168.1.1" },
+    });
+    assert.equal(onlyStatic.ok, true);
+    if (!onlyStatic.ok) return;
+    const yamlStatic = compileStashYaml({
+      origin: "https://tower.example.com",
+      settings: makeBaseSettings({ profile_general: onlyStatic.value }),
+      nodes: SAMPLE_NODES,
+      groups: SAMPLE_GROUPS,
+      rules: SAMPLE_RULES,
+    });
+    const docStatic = parseYaml(yamlStatic) as Record<string, unknown>;
+    assert.deepEqual(docStatic.hosts, { "router.lan": "192.168.1.1" });
+    assert.equal("nameserver-policy" in (docStatic.dns as Record<string, unknown>), false);
+  });
+
+  it("supports hosts, hosts_set, hosts_remove partial patches and rejects injection / prototype pollution", () => {
+    const base = makeDefaultProfileGeneral();
+
+    // Incremental hosts_set
+    const s1 = applyProfileGeneralPatch(base, {
+      hosts_set: { "*.byted.org": "server:10.1.0.2", "router.lan": "192.168.1.1" },
+    });
+    assert.equal(s1.ok, true);
+    if (!s1.ok) return;
+    assert.deepEqual(s1.value.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "router.lan": "192.168.1.1",
+    });
+
+    // Upsert via hosts_set preserves other keys
+    const s2 = applyProfileGeneralPatch(s1.value, {
+      hosts_set: { "router.lan": "192.168.2.1", "nas.lan": "192.168.2.10" },
+    });
+    assert.equal(s2.ok, true);
+    if (!s2.ok) return;
+    assert.deepEqual(s2.value.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "router.lan": "192.168.2.1",
+      "nas.lan": "192.168.2.10",
+    });
+
+    // Delete via hosts_remove preserves other keys
+    const s3 = applyProfileGeneralPatch(s2.value, {
+      hosts_remove: ["router.lan", "nonexistent.lan"],
+    });
+    assert.equal(s3.ok, true);
+    if (!s3.ok) return;
+    assert.deepEqual(s3.value.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "nas.lan": "192.168.2.10",
+    });
+
+    // Full replace via hosts: {} clears all
+    const s4 = applyProfileGeneralPatch(s3.value, { hosts: {} });
+    assert.equal(s4.ok, true);
+    if (!s4.ok) return;
+    assert.deepEqual(s4.value.hosts, {});
+
+    // Injection & prototype pollution rejections
+    assert.equal(applyProfileGeneralPatch(base, { hosts: "not-an-object" }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "bad key": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a=b": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "[Rule]": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a\nb": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "#comment": "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { constructor: "1.2.3.4" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { prototype: "1.2.3.4" } }).ok, false);
+    assert.equal(
+      applyProfileGeneralPatch(base, { hosts: JSON.parse('{"__proto__":"1.2.3.4"}') }).ok,
+      false
+    );
+    assert.equal(
+      applyProfileGeneralPatch(base, { hosts_set: JSON.parse('{"__proto__":"1.2.3.4"}') }).ok,
+      false
+    );
+    assert.equal(applyProfileGeneralPatch(base, { hosts_remove: ["__proto__"] }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts_remove: "not-an-array" }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "1.2.3.4\n[Rule]\nFINAL,DIRECT" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "[Rule]" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "1.2.3.4\0" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "server:" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "server:[Rule]" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": "server:javascript:alert(1)" } }).ok, false);
+    assert.equal(applyProfileGeneralPatch(base, { hosts: { "a.com": 12345 } }).ok, false);
+
+    // parseHostsText / formatHostsText round-trip & injection protection
+    const textParsed = parseHostsText(
+      ["# Internal DNS", "*.byted.org = server:10.1.0.2", "", "router.lan = 192.168.1.1"].join("\n")
+    );
+    assert.equal(textParsed.ok, true);
+    if (textParsed.ok) {
+      assert.deepEqual(textParsed.hosts, {
+        "*.byted.org": "server:10.1.0.2",
+        "router.lan": "192.168.1.1",
+      });
+      assert.equal(
+        formatHostsText(textParsed.hosts),
+        "*.byted.org = server:10.1.0.2\nrouter.lan = 192.168.1.1"
+      );
+    }
+    assert.equal(parseHostsText("[Rule]\nFINAL,DIRECT").ok, false);
+    assert.equal(parseHostsText("missing-equals-sign").ok, false);
+
+    // D1 hydration drops invalid entries while keeping valid ones and other fields
+    const hydrated = hydrateProfileGeneral({
+      loglevel: "info",
+      hosts: {
+        "*.byted.org": "server:10.1.0.2",
+        "[Evil]": "1.2.3.4",
+        "bad.val": "[Rule]",
+      },
+    });
+    assert.equal(hydrated.loglevel, "info");
+    assert.deepEqual(hydrated.hosts, { "*.byted.org": "server:10.1.0.2" });
+
+    // Non-object hosts in D1 falls back to {}
+    const hydratedCorrupt = hydrateProfileGeneral({ hosts: ["bad"] });
+    assert.deepEqual(hydratedCorrupt.hosts, {});
+  });
+
+  it("supports REST /api/settings and /sub/:token for hosts, hosts_set, hosts_remove, validation 400, and reset", async () => {
+    const db = createMockD1();
+    const env = { DB: db };
+
+    // Initial GET has hosts: {}
+    const getRes = await worker.fetch(new Request("http://localhost:8787/api/settings"), env);
+    assert.equal(getRes.status, 200);
+    const initial = (await getRes.json()) as TowerSettings;
+    assert.deepEqual(initial.profile_general.hosts, {});
+
+    // PUT hosts_set
+    const setRes = await worker.fetch(
+      new Request("http://localhost:8787/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profile_general: {
+            hosts_set: {
+              "*.byted.org": "server:10.1.0.2",
+              "router.lan": "192.168.1.1",
+            },
+          },
+        }),
+      }),
+      env
+    );
+    assert.equal(setRes.status, 200);
+    const snap1 = (await setRes.json()) as {
+      settings: TowerSettings;
+      compiled_preview: { surge6: string; stash: string };
+    };
+    assert.deepEqual(snap1.settings.profile_general.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "router.lan": "192.168.1.1",
+    });
+    assert.ok(snap1.compiled_preview.surge6.includes("[Host]\n*.byted.org = server:10.1.0.2\nrouter.lan = 192.168.1.1"));
+    const stashPreviewDoc = parseYaml(snap1.compiled_preview.stash) as Record<string, unknown>;
+    assert.deepEqual(stashPreviewDoc.hosts, { "router.lan": "192.168.1.1" });
+    assert.deepEqual((stashPreviewDoc.dns as Record<string, unknown>)["nameserver-policy"], {
+      "*.byted.org": "10.1.0.2",
+    });
+
+    // PUT hosts_remove
+    const remRes = await worker.fetch(
+      new Request("http://localhost:8787/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          profile_general: { hosts_remove: ["router.lan"] },
+        }),
+      }),
+      env
+    );
+    assert.equal(remRes.status, 200);
+    const snap2 = (await remRes.json()) as { settings: TowerSettings };
+    assert.deepEqual(snap2.settings.profile_general.hosts, { "*.byted.org": "server:10.1.0.2" });
+
+    // Invalid PUT returns 400 (prototype pollution via raw JSON)
+    const badRes = await worker.fetch(
+      new Request("http://localhost:8787/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: '{"profile_general":{"hosts":{"__proto__":"1.2.3.4"}}}',
+      }),
+      env
+    );
+    assert.equal(badRes.status, 400);
+
+    // /sub/:token reflects [Host] in Surge and nameserver-policy in Stash
+    const subSurge = await worker.fetch(
+      new Request(`http://localhost:8787/sub/${snap2.settings.sub_token}?target=surge6`, {
+        headers: { "user-agent": "Surge Mac/6.12" },
+      }),
+      env
+    );
+    assert.equal(subSurge.status, 200);
+    const surgeBody = await subSurge.text();
+    assert.ok(surgeBody.includes("[Host]\n*.byted.org = server:10.1.0.2"));
+
+    // Reset clears hosts back to {}
+    const resetRes = await worker.fetch(
+      new Request("http://localhost:8787/api/settings", {
+        method: "PUT",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ reset_profile_general: true }),
+      }),
+      env
+    );
+    assert.equal(resetRes.status, 200);
+    const snapReset = (await resetRes.json()) as {
+      settings: TowerSettings;
+      compiled_preview: { surge6: string; stash: string };
+    };
+    assert.deepEqual(snapReset.settings.profile_general.hosts, {});
+    assert.equal(snapReset.compiled_preview.surge6.includes("[Host]"), false);
+    assert.equal(snapReset.compiled_preview.stash.includes("nameserver-policy:"), false);
+  });
+
+  it("supports MCP get_settings, update_settings (hosts/hosts_set/hosts_remove/reset), and compile_profile", async () => {
+    async function callMcp(db: D1Database, method: string, params?: Record<string, unknown>) {
+      const req = new Request("https://tower.example.com/mcp", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+      });
+      const res = await handleMcpPost(req, { db, origin: "https://tower.example.com" });
+      return (await res.json()) as {
+        result?: {
+          tools?: Array<{
+            name: string;
+            inputSchema: {
+              properties: {
+                profile_general?: { properties: Record<string, { description?: string }> };
+              };
+            };
+          }>;
+          content?: Array<{ type: string; text: string }>;
+          isError?: boolean;
+        };
+      };
+    }
+
+    const db = createMockD1();
+    await saveSettings(db, {});
+
+    // 1. Schema exposes hosts, hosts_set, hosts_remove with clear descriptions
+    const listResp = await callMcp(db, "tools/list");
+    const updateTool = listResp.result?.tools?.find((t) => t.name === "update_settings");
+    const pgProps = updateTool?.inputSchema.properties.profile_general?.properties || {};
+    assert.ok("hosts" in pgProps);
+    assert.ok("hosts_set" in pgProps);
+    assert.ok("hosts_remove" in pgProps);
+    assert.ok(pgProps.hosts.description?.includes("server:"));
+
+    // 2. update_settings with hosts_set
+    const up1 = await callMcp(db, "tools/call", {
+      name: "update_settings",
+      arguments: {
+        profile_general: {
+          hosts_set: {
+            "*.byted.org": "server:10.1.0.2",
+            "router.lan": "192.168.1.1",
+          },
+        },
+      },
+    });
+    assert.equal(up1.result?.isError, undefined);
+    const up1Data = JSON.parse(up1.result!.content![0].text) as {
+      settings: TowerSettings;
+      effective_preview: {
+        surge_host: string | null;
+        stash_global: Record<string, unknown>;
+        stash_global_yaml: string;
+      };
+    };
+    assert.deepEqual(up1Data.settings.profile_general.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "router.lan": "192.168.1.1",
+    });
+    assert.equal(up1Data.effective_preview.surge_host, "[Host]\n*.byted.org = server:10.1.0.2\nrouter.lan = 192.168.1.1");
+    assert.deepEqual(up1Data.effective_preview.stash_global.hosts, { "router.lan": "192.168.1.1" });
+    assert.deepEqual(
+      (up1Data.effective_preview.stash_global.dns as Record<string, unknown>)["nameserver-policy"],
+      { "*.byted.org": "10.1.0.2" }
+    );
+    assert.ok(up1Data.effective_preview.stash_global_yaml.includes("hosts:"));
+    assert.ok(up1Data.effective_preview.stash_global_yaml.includes("nameserver-policy:"));
+
+    // 3. get_settings with include_compiled_preview: true shows [Host] and Stash hosts/nameserver-policy
+    const getResp = await callMcp(db, "tools/call", {
+      name: "get_settings",
+      arguments: { include_compiled_preview: true },
+    });
+    assert.equal(getResp.result?.isError, undefined);
+    const getData = JSON.parse(getResp.result!.content![0].text) as {
+      settings: TowerSettings;
+      effective_preview: { surge_host: string | null; stash_global: Record<string, unknown>; stash_global_yaml: string };
+    };
+    assert.deepEqual(getData.settings.profile_general.hosts, {
+      "*.byted.org": "server:10.1.0.2",
+      "router.lan": "192.168.1.1",
+    });
+    assert.ok(getData.effective_preview.surge_host?.includes("[Host]"));
+    assert.ok(getData.effective_preview.surge_host?.includes("*.byted.org = server:10.1.0.2"));
+    assert.ok(getData.effective_preview.stash_global_yaml.includes("nameserver-policy:"));
+
+    // 4. compile_profile immediately reflects [Host] in Surge and hosts/nameserver-policy in Stash
+    const compiledSurge = await callMcp(db, "tools/call", {
+      name: "compile_profile",
+      arguments: { format: "surge6" },
+    });
+    const compiledSurgeData = JSON.parse(compiledSurge.result!.content![0].text) as { content: string };
+    assert.ok(compiledSurgeData.content.includes("[Host]\n*.byted.org = server:10.1.0.2\nrouter.lan = 192.168.1.1"));
+
+    const compiledStash = await callMcp(db, "tools/call", {
+      name: "compile_profile",
+      arguments: { format: "stash" },
+    });
+    const compiledStashData = JSON.parse(compiledStash.result!.content![0].text) as { content: string };
+    const compiledStashDoc = parseYaml(compiledStashData.content) as Record<string, unknown>;
+    assert.deepEqual(compiledStashDoc.hosts, { "router.lan": "192.168.1.1" });
+    assert.deepEqual((compiledStashDoc.dns as Record<string, unknown>)["nameserver-policy"], {
+      "*.byted.org": "10.1.0.2",
+    });
+
+    // 5. hosts_remove removes one entry without affecting others
+    const up2 = await callMcp(db, "tools/call", {
+      name: "update_settings",
+      arguments: {
+        profile_general: {
+          hosts_remove: ["router.lan"],
+        },
+      },
+    });
+    assert.equal(up2.result?.isError, undefined);
+    const up2Data = JSON.parse(up2.result!.content![0].text) as { settings: TowerSettings };
+    assert.deepEqual(up2Data.settings.profile_general.hosts, { "*.byted.org": "server:10.1.0.2" });
+
+    // 5. Invalid MCP input returns isError: true
+    const badMcp = await callMcp(db, "tools/call", {
+      name: "update_settings",
+      arguments: {
+        profile_general: {
+          hosts_set: { "evil.com": "1.2.3.4\n[Rule]\nFINAL,DIRECT" },
+        },
+      },
+    });
+    assert.equal(badMcp.result?.isError, true);
+
+    // 6. hosts full replace
+    const up3 = await callMcp(db, "tools/call", {
+      name: "update_settings",
+      arguments: {
+        profile_general: {
+          hosts: { "only.lan": "10.0.0.5" },
+        },
+      },
+    });
+    assert.equal(up3.result?.isError, undefined);
+    const up3Data = JSON.parse(up3.result!.content![0].text) as { settings: TowerSettings };
+    assert.deepEqual(up3Data.settings.profile_general.hosts, { "only.lan": "10.0.0.5" });
+
+    // 7. reset_profile_general clears hosts back to {} and surge_host to null
+    const resetResp = await callMcp(db, "tools/call", {
+      name: "update_settings",
+      arguments: { reset_profile_general: true },
+    });
+    assert.equal(resetResp.result?.isError, undefined);
+    const resetData = JSON.parse(resetResp.result!.content![0].text) as {
+      settings: TowerSettings;
+      effective_preview: { surge_host: string | null; stash_global: Record<string, unknown> };
+    };
+    assert.deepEqual(resetData.settings.profile_general.hosts, {});
+    assert.equal(resetData.effective_preview.surge_host, null);
+    assert.equal("hosts" in resetData.effective_preview.stash_global, false);
   });
 });

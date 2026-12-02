@@ -19,12 +19,19 @@ export const MANAGED_INTERVAL_MIN = 60;
 export const MANAGED_INTERVAL_MAX = 604800;
 export const STASH_PORT_MIN = 1;
 export const STASH_PORT_MAX = 65535;
+export const HOSTS_MAX_ENTRIES = 512;
 
 export const RESERVED_STASH_TOP_KEYS = new Set(["proxies", "proxy-groups", "rule-providers", "rules"]);
 const FORBIDDEN_PROTO_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const ALLOWED_DNS_SERVER_PROTOCOLS = new Set(["https:", "http:", "tls:", "quic:", "h3:", "udp:", "tcp:", "dhcp:"]);
 const SURGE_KEY_REGEX = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const SINGLE_LINE_CONTROL_REGEX = /[\x00-\x1f\x7f]/;
 const MULTI_LINE_CONTROL_REGEX = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/;
+const SERVER_PREFIX_REGEX = /^server:/i;
+const IPV6_BRACKET_HOST_PORT_REGEX = /^\[[0-9a-fA-F:]+\](?::\d{1,5})?$/;
+const BARE_IPV6_REGEX = /^[0-9a-fA-F:]+$/;
+const HOST_OR_IPV4_REGEX = /^[A-Za-z0-9._-]+$/;
+const HOST_OR_IPV4_WITH_PORT_REGEX = /^[A-Za-z0-9._-]+:\d{1,5}$/;
 
 const DEFAULT_STASH_CONFIG: StashProfileConfig = {
   mixed_port: 7890,
@@ -48,6 +55,7 @@ export const DEFAULT_PROFILE_GENERAL: ProfileGeneralConfig = {
   internet_test_url: "http://connectivitycheck.platform.hicloud.com/generate_204",
   test_timeout: 3,
   managed_interval: 43200,
+  hosts: {},
   surge_general_extra: "",
   stash: { ...DEFAULT_STASH_CONFIG, dns_nameserver: [], dns_fake_ip_filter: [] },
 };
@@ -55,6 +63,7 @@ export const DEFAULT_PROFILE_GENERAL: ProfileGeneralConfig = {
 export function makeDefaultProfileGeneral(): ProfileGeneralConfig {
   return {
     ...DEFAULT_PROFILE_GENERAL,
+    hosts: {},
     stash: {
       ...DEFAULT_STASH_CONFIG,
       dns_nameserver: [],
@@ -346,6 +355,10 @@ export function parseStashOverrideYaml(raw: string):
     return { ok: false, error: "stash.override_yaml 中的 'dns' 字段必须是对象" };
   }
 
+  if ("hosts" in parsed && parsed.hosts !== undefined && !isPlainObject(parsed.hosts)) {
+    return { ok: false, error: "stash.override_yaml 中的 'hosts' 字段必须是对象" };
+  }
+
   return {
     ok: true,
     normalized: raw.replace(/\r\n/g, "\n").trim(),
@@ -384,6 +397,231 @@ export function extractStashFakeIpFilterFromSkipProxy(skipProxyRaw: string): str
   return domains;
 }
 
+export function isServerHostValue(value: string): boolean {
+  return SERVER_PREFIX_REGEX.test(value.trim());
+}
+
+export function validateHostKey(
+  raw: unknown,
+  fieldName = "profile_general.hosts"
+): { ok: true; key: string } | { ok: false; error: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, error: `${fieldName} 的域名键必须是字符串` };
+  }
+  if (SINGLE_LINE_CONTROL_REGEX.test(raw)) {
+    return { ok: false, error: `${fieldName} 的域名键不允许包含换行符或控制字符` };
+  }
+  if (FORBIDDEN_PROTO_KEYS.has(raw)) {
+    return { ok: false, error: `${fieldName} 禁止使用非法原型链键名 '${raw}'` };
+  }
+  const key = raw.trim();
+  if (!key) {
+    return { ok: false, error: `${fieldName} 的域名键不能为空` };
+  }
+  if (FORBIDDEN_PROTO_KEYS.has(key)) {
+    return { ok: false, error: `${fieldName} 禁止使用非法原型链键名 '${key}'` };
+  }
+  if (key.length > 255) {
+    return { ok: false, error: `${fieldName} 的域名键 '${key.slice(0, 32)}...' 长度超出限制（最多 255 字符）` };
+  }
+  if (/[\s=[\]]/.test(key)) {
+    return { ok: false, error: `${fieldName} 的域名键 '${key}' 不能包含空白字符、'='、'[' 或 ']'` };
+  }
+  if (/^(#|;|\/\/)/.test(key)) {
+    return { ok: false, error: `${fieldName} 的域名键 '${key}' 不能以注释符号开头` };
+  }
+  return { ok: true, key };
+}
+
+export function validateHostValue(
+  raw: unknown,
+  keyLabel: string,
+  fieldName = "profile_general.hosts"
+): { ok: true; value: string } | { ok: false; error: string } {
+  if (typeof raw !== "string") {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 的目标值必须是字符串` };
+  }
+  if (SINGLE_LINE_CONTROL_REGEX.test(raw)) {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 不允许包含换行符或控制字符` };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 的目标值不能为空` };
+  }
+  if (trimmed.length > 512) {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 长度超出限制（最多 512 字符）` };
+  }
+  if (trimmed.startsWith("[")) {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 禁止注入 [Section] 段落头` };
+  }
+
+  if (SERVER_PREFIX_REGEX.test(trimmed)) {
+    if (/\s/.test(trimmed)) {
+      return { ok: false, error: `${fieldName}['${keyLabel}'] 的 server: 目标值不能包含空白字符` };
+    }
+    if (/[#;]/.test(trimmed)) {
+      return { ok: false, error: `${fieldName}['${keyLabel}'] 的 server: 目标值不能包含 '#' 或 ';'` };
+    }
+    const spec = trimmed.slice("server:".length);
+    if (!spec) {
+      return { ok: false, error: `${fieldName}['${keyLabel}'] 的 server: 后必须指定 DNS 服务器地址` };
+    }
+    const lowerSpec = spec.toLowerCase();
+    if (lowerSpec === "system" || lowerSpec === "syslib") {
+      return { ok: true, value: trimmed };
+    }
+    if (spec.includes("://")) {
+      let parsed: URL;
+      try {
+        parsed = new URL(spec);
+      } catch {
+        return { ok: false, error: `${fieldName}['${keyLabel}'] 的 DNS URL '${spec}' 格式不合法` };
+      }
+      if (!ALLOWED_DNS_SERVER_PROTOCOLS.has(parsed.protocol) || !parsed.hostname) {
+        return { ok: false, error: `${fieldName}['${keyLabel}'] 的 DNS 协议 '${parsed.protocol}' 不受支持` };
+      }
+      if (/\[[^0-9a-fA-F:]/.test(spec)) {
+        return { ok: false, error: `${fieldName}['${keyLabel}'] 包含非法 '[' 或 [Section] 字符` };
+      }
+      return { ok: true, value: trimmed };
+    }
+    if (IPV6_BRACKET_HOST_PORT_REGEX.test(spec)) {
+      return { ok: true, value: trimmed };
+    }
+    const isBareIpv6 = spec.split(":").length >= 3 && BARE_IPV6_REGEX.test(spec);
+    if (!isBareIpv6 && !HOST_OR_IPV4_REGEX.test(spec) && !HOST_OR_IPV4_WITH_PORT_REGEX.test(spec)) {
+      return {
+        ok: false,
+        error: `${fieldName}['${keyLabel}'] 的 server: 目标值 '${spec}' 不合法（支持 IP、IP:端口、DoH/DoT URL、system 或 syslib）`,
+      };
+    }
+    return { ok: true, value: trimmed };
+  }
+
+  if (/[[\]=#;]/.test(trimmed)) {
+    return {
+      ok: false,
+      error: `${fieldName}['${keyLabel}'] 禁止包含 '['、']'、'='、'#' 或 ';'（防段落与指令注入）`,
+    };
+  }
+
+  const parts = trimmed.split(",").map((part) => part.trim());
+  if (parts.length === 0 || parts.some((part) => !part)) {
+    return { ok: false, error: `${fieldName}['${keyLabel}'] 包含空的目标项，请检查逗号分隔格式` };
+  }
+  for (const part of parts) {
+    const isBareIpv6 = part.split(":").length >= 3 && BARE_IPV6_REGEX.test(part);
+    if (!isBareIpv6 && !HOST_OR_IPV4_REGEX.test(part)) {
+      return {
+        ok: false,
+        error: `${fieldName}['${keyLabel}'] 的静态目标 '${part}' 不合法（仅允许 IPv4/IPv6 地址、逗号分隔多 IP 或主机名）`,
+      };
+    }
+  }
+  return { ok: true, value: parts.join(", ") };
+}
+
+function validateHostsMap(
+  raw: unknown,
+  fieldName: string
+): { ok: true; hosts: Record<string, string> } | { ok: false; error: string } {
+  if (!isPlainObject(raw)) {
+    return { ok: false, error: `${fieldName} 必须是一个域名到目标值的 JSON 对象（键值对）` };
+  }
+  const entries = Object.entries(raw);
+  if (entries.length > HOSTS_MAX_ENTRIES) {
+    return { ok: false, error: `${fieldName} 条目数超出上限（最多 ${HOSTS_MAX_ENTRIES} 条）` };
+  }
+  const normalized: Record<string, string> = {};
+  for (const [rawKey, rawVal] of entries) {
+    const keyRes = validateHostKey(rawKey, fieldName);
+    if (!keyRes.ok) return keyRes;
+    const valRes = validateHostValue(rawVal, keyRes.key, fieldName);
+    if (!valRes.ok) return valRes;
+    normalized[keyRes.key] = valRes.value;
+  }
+  return { ok: true, hosts: normalized };
+}
+
+export function formatHostsText(hosts: Record<string, string>): string {
+  return Object.entries(hosts)
+    .map(([key, value]) => `${key} = ${value}`)
+    .join("\n");
+}
+
+export function parseHostsText(raw: string):
+  | { ok: true; hosts: Record<string, string> }
+  | { ok: false; error: string } {
+  if (raw.length > 32768) {
+    return { ok: false, error: "hosts 文本长度超出限制（最多 32768 字符）" };
+  }
+  if (MULTI_LINE_CONTROL_REGEX.test(raw)) {
+    return { ok: false, error: "hosts 文本包含非法控制字符" };
+  }
+  const hosts: Record<string, string> = {};
+  const rawLines = raw.split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    const lineNo = i + 1;
+    const trimmed = rawLines[i].trim();
+    if (!trimmed) continue;
+    if (trimmed.startsWith("#!")) {
+      return { ok: false, error: `hosts 第 ${lineNo} 行禁止使用 '#!' 指令行` };
+    }
+    if (trimmed.startsWith("[")) {
+      return { ok: false, error: `hosts 第 ${lineNo} 行禁止注入 [Section] 段落头` };
+    }
+    if (trimmed.startsWith("#") || trimmed.startsWith("//") || trimmed.startsWith(";")) {
+      continue;
+    }
+    const eqIdx = trimmed.indexOf("=");
+    if (eqIdx === -1) {
+      return { ok: false, error: `hosts 第 ${lineNo} 行格式错误：必须为 '域名 = 目标值' 形式` };
+    }
+    const rawKey = trimmed.slice(0, eqIdx);
+    const rawVal = trimmed.slice(eqIdx + 1);
+    const keyRes = validateHostKey(rawKey, `hosts 第 ${lineNo} 行`);
+    if (!keyRes.ok) return keyRes;
+    const valRes = validateHostValue(rawVal, keyRes.key, `hosts 第 ${lineNo} 行`);
+    if (!valRes.ok) return valRes;
+    hosts[keyRes.key] = valRes.value;
+  }
+  if (Object.keys(hosts).length > HOSTS_MAX_ENTRIES) {
+    return { ok: false, error: `hosts 条目数超出上限（最多 ${HOSTS_MAX_ENTRIES} 条）` };
+  }
+  return { ok: true, hosts };
+}
+
+export function extractStashHostsAndNameserverPolicy(hosts: Record<string, string>): {
+  staticHosts: Record<string, string | string[]>;
+  nameserverPolicy: Record<string, string>;
+} {
+  const staticHosts: Record<string, string | string[]> = {};
+  const nameserverPolicy: Record<string, string> = {};
+
+  for (const [rawKey, rawVal] of Object.entries(hosts)) {
+    if (FORBIDDEN_PROTO_KEYS.has(rawKey)) continue;
+    const key = rawKey.trim();
+    const value = rawVal.trim();
+    if (!key || !value) continue;
+
+    if (SERVER_PREFIX_REGEX.test(value)) {
+      const target = value.replace(SERVER_PREFIX_REGEX, "").trim();
+      if (!target) continue;
+      const lowerTarget = target.toLowerCase();
+      nameserverPolicy[key] = lowerTarget === "syslib" || lowerTarget === "system" ? "system" : target;
+    } else {
+      const parts = splitCommaEntries(value);
+      if (parts.length === 1) {
+        staticHosts[key] = parts[0];
+      } else if (parts.length > 1) {
+        staticHosts[key] = parts;
+      }
+    }
+  }
+
+  return { staticHosts, nameserverPolicy };
+}
+
 export function deepMergePlainObjects(
   base: Record<string, unknown>,
   override: Record<string, unknown>
@@ -412,6 +650,9 @@ export interface ProfileGeneralPatchInput {
   internet_test_url?: unknown;
   test_timeout?: unknown;
   managed_interval?: unknown;
+  hosts?: unknown;
+  hosts_set?: unknown;
+  hosts_remove?: unknown;
   surge_general_extra?: unknown;
   stash?: unknown;
 }
@@ -425,8 +666,17 @@ export function applyProfileGeneralPatch(
   }
 
   const p = patch as ProfileGeneralPatchInput;
+  const clonedHosts: Record<string, string> = {};
+  if (isPlainObject(base.hosts)) {
+    for (const [k, v] of Object.entries(base.hosts)) {
+      if (!FORBIDDEN_PROTO_KEYS.has(k) && typeof v === "string") {
+        clonedHosts[k] = v;
+      }
+    }
+  }
   const next: ProfileGeneralConfig = {
     ...base,
+    hosts: clonedHosts,
     stash: {
       ...base.stash,
       dns_nameserver: [...base.stash.dns_nameserver],
@@ -532,6 +782,42 @@ export function applyProfileGeneralPatch(
     );
     if (!res.ok) return res;
     next.managed_interval = res.value;
+  }
+
+  if (p.hosts !== undefined) {
+    const parsedHosts = validateHostsMap(p.hosts, "profile_general.hosts");
+    if (!parsedHosts.ok) return parsedHosts;
+    next.hosts = parsedHosts.hosts;
+  }
+
+  if (p.hosts_set !== undefined) {
+    const parsedSet = validateHostsMap(p.hosts_set, "profile_general.hosts_set");
+    if (!parsedSet.ok) return parsedSet;
+    const mergedHosts: Record<string, string> = { ...next.hosts, ...parsedSet.hosts };
+    if (Object.keys(mergedHosts).length > HOSTS_MAX_ENTRIES) {
+      return { ok: false, error: `profile_general.hosts 条目数超出上限（最多 ${HOSTS_MAX_ENTRIES} 条）` };
+    }
+    next.hosts = mergedHosts;
+  }
+
+  if (p.hosts_remove !== undefined) {
+    if (!Array.isArray(p.hosts_remove)) {
+      return { ok: false, error: "profile_general.hosts_remove 必须是域名字符串数组" };
+    }
+    if (p.hosts_remove.length > HOSTS_MAX_ENTRIES) {
+      return { ok: false, error: `profile_general.hosts_remove 条目数超出上限（最多 ${HOSTS_MAX_ENTRIES} 条）` };
+    }
+    const keysToRemove: string[] = [];
+    for (const rawKey of p.hosts_remove) {
+      const keyRes = validateHostKey(rawKey, "profile_general.hosts_remove");
+      if (!keyRes.ok) return keyRes;
+      keysToRemove.push(keyRes.key);
+    }
+    for (const key of keysToRemove) {
+      if (Object.prototype.hasOwnProperty.call(next.hosts, key)) {
+        delete next.hosts[key];
+      }
+    }
   }
 
   if (p.surge_general_extra !== undefined) {
@@ -668,7 +954,7 @@ export function hydrateProfileGeneral(raw: unknown): ProfileGeneralConfig {
   const defaults = makeDefaultProfileGeneral();
   if (!isPlainObject(raw)) return defaults;
 
-  const result = { ...defaults, stash: { ...defaults.stash } };
+  const result = { ...defaults, hosts: {}, stash: { ...defaults.stash } };
   const candidateKeys: Array<keyof ProfileGeneralPatchInput> = [
     "skip_proxy",
     "dns_server",
@@ -689,6 +975,19 @@ export function hydrateProfileGeneral(raw: unknown): ProfileGeneralConfig {
         Object.assign(result, applied.value);
       }
     }
+  }
+
+  if (isPlainObject(raw.hosts)) {
+    const safeHosts: Record<string, string> = {};
+    for (const [rawKey, rawVal] of Object.entries(raw.hosts)) {
+      if (Object.keys(safeHosts).length >= HOSTS_MAX_ENTRIES) break;
+      const keyRes = validateHostKey(rawKey);
+      if (!keyRes.ok) continue;
+      const valRes = validateHostValue(rawVal, keyRes.key);
+      if (!valRes.ok) continue;
+      safeHosts[keyRes.key] = valRes.value;
+    }
+    result.hosts = safeHosts;
   }
 
   if (isPlainObject(raw.stash)) {

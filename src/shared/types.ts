@@ -25,6 +25,7 @@ export interface ProfileGeneralConfig {
   internet_test_url: string;
   test_timeout: number;
   managed_interval: number;
+  hosts: Record<string, string>;
   surge_general_extra: string;
   stash: StashProfileConfig;
 }

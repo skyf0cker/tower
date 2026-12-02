@@ -11,8 +11,13 @@ import {
   TEST_TIMEOUT_MAX,
   TEST_TIMEOUT_MIN,
   applyProfileGeneralPatch,
+  formatHostsText,
+  isServerHostValue,
   makeDefaultProfileGeneral,
+  parseHostsText,
   splitCommaEntries,
+  validateHostKey,
+  validateHostValue,
 } from "../../shared/profileGeneral";
 import type {
   DashboardSnapshot,
@@ -33,6 +38,21 @@ interface Props {
   onOpenFullPreview: () => void;
 }
 
+interface HostRow {
+  id: string;
+  key: string;
+  value: string;
+}
+
+let hostRowCounter = 0;
+function hostsRecordToRows(hosts: Record<string, string> | undefined): HostRow[] {
+  return Object.entries(hosts || {}).map(([key, value]) => ({
+    id: `host_row_${++hostRowCounter}`,
+    key,
+    value,
+  }));
+}
+
 export function ProfileGeneralPanel({
   data,
   busy,
@@ -44,6 +64,12 @@ export function ProfileGeneralPanel({
   const [skipProxy, setSkipProxy] = useState(persisted.skip_proxy);
   const [skipProxyRawMode, setSkipProxyRawMode] = useState(false);
   const [newSkipEntry, setNewSkipEntry] = useState("");
+
+  const [hostRows, setHostRows] = useState<HostRow[]>(() => hostsRecordToRows(persisted.hosts));
+  const [hostsRawMode, setHostsRawMode] = useState(false);
+  const [hostsText, setHostsText] = useState(() => formatHostsText(persisted.hosts || {}));
+  const [newHostKey, setNewHostKey] = useState("");
+  const [newHostValue, setNewHostValue] = useState("");
 
   const [dnsServer, setDnsServer] = useState(persisted.dns_server);
   const [encryptedDnsServer, setEncryptedDnsServer] = useState(persisted.encrypted_dns_server);
@@ -76,6 +102,10 @@ export function ProfileGeneralPanel({
 
   useEffect(() => {
     setSkipProxy(persisted.skip_proxy);
+    setHostRows(hostsRecordToRows(persisted.hosts));
+    setHostsText(formatHostsText(persisted.hosts || {}));
+    setNewHostKey("");
+    setNewHostValue("");
     setDnsServer(persisted.dns_server);
     setEncryptedDnsServer(persisted.encrypted_dns_server);
     setIpv6(persisted.ipv6);
@@ -99,7 +129,39 @@ export function ProfileGeneralPanel({
 
   const skipProxyEntries = useMemo(() => splitCommaEntries(skipProxy), [skipProxy]);
 
-  const buildDraftPayload = () => {
+  const activeHostCount = useMemo(() => {
+    if (hostsRawMode) {
+      const parsed = parseHostsText(hostsText);
+      return parsed.ok ? Object.keys(parsed.hosts).length : hostRows.filter((r) => r.key.trim() || r.value.trim()).length;
+    }
+    return hostRows.filter((r) => r.key.trim() || r.value.trim()).length;
+  }, [hostsRawMode, hostsText, hostRows]);
+
+  const resolveDraftHosts = (): { ok: true; hosts: Record<string, string> } | { ok: false; error: string } => {
+    if (hostsRawMode) {
+      return parseHostsText(hostsText);
+    }
+    const result: Record<string, string> = {};
+    for (const row of hostRows) {
+      const k = row.key.trim();
+      const v = row.value.trim();
+      if (!k && !v) continue;
+      if (!k || !v) {
+        return { ok: false, error: "Hosts 映射中存在未填完整的行，请补全域名与目标值或删除该行" };
+      }
+      const keyRes = validateHostKey(row.key, "profile_general.hosts");
+      if (!keyRes.ok) return keyRes;
+      if (Object.prototype.hasOwnProperty.call(result, keyRes.key)) {
+        return { ok: false, error: `Hosts 映射存在重复域名 '${keyRes.key}'，请合并或删除重复项` };
+      }
+      const valRes = validateHostValue(row.value, keyRes.key, "profile_general.hosts");
+      if (!valRes.ok) return valRes;
+      result[keyRes.key] = valRes.value;
+    }
+    return { ok: true, hosts: result };
+  };
+
+  const buildDraftPayload = (hostsMap: Record<string, string>) => {
     const parsedTimeout = Number(testTimeout);
     const parsedInterval = Number(managedInterval);
     const parsedPort = Number(stashMixedPort);
@@ -119,6 +181,7 @@ export function ProfileGeneralPanel({
       internet_test_url: internetTestUrl,
       test_timeout: parsedTimeout,
       managed_interval: parsedInterval,
+      hosts: hostsMap,
       surge_general_extra: surgeGeneralExtra,
       stash: {
         mixed_port: parsedPort,
@@ -149,8 +212,18 @@ export function ProfileGeneralPanel({
       .map((s) => s.trim())
       .filter(Boolean);
 
+    const persistedHosts = persisted.hosts || {};
+    const hostsChanged = hostsRawMode
+      ? hostsText.replace(/\r\n/g, "\n").trim() !== formatHostsText(persistedHosts).trim()
+      : JSON.stringify(
+          hostRows
+            .filter((r) => r.key.trim() || r.value.trim())
+            .map((r) => [r.key.trim(), r.value.trim()])
+        ) !== JSON.stringify(Object.entries(persistedHosts));
+
     return (
       normalizedSkip !== persisted.skip_proxy ||
+      hostsChanged ||
       dnsServer.trim() !== persisted.dns_server ||
       encryptedDnsServer.trim() !== persisted.encrypted_dns_server ||
       ipv6 !== persisted.ipv6 ||
@@ -172,6 +245,9 @@ export function ProfileGeneralPanel({
     );
   }, [
     skipProxy,
+    hostsRawMode,
+    hostsText,
+    hostRows,
     dnsServer,
     encryptedDnsServer,
     ipv6,
@@ -192,6 +268,58 @@ export function ProfileGeneralPanel({
     stashOverrideYaml,
     persisted,
   ]);
+
+  const handleToggleHostsMode = () => {
+    setFormError(null);
+    if (!hostsRawMode) {
+      const lines = hostRows
+        .filter((r) => r.key.trim() || r.value.trim())
+        .map((r) => `${r.key.trim()} = ${r.value.trim()}`);
+      setHostsText(lines.join("\n"));
+      setHostsRawMode(true);
+    } else {
+      const parsed = parseHostsText(hostsText);
+      if (!parsed.ok) {
+        setFormError(parsed.error);
+        return;
+      }
+      setHostRows(hostsRecordToRows(parsed.hosts));
+      setHostsRawMode(false);
+    }
+  };
+
+  const handleAddHostRow = () => {
+    const keyRes = validateHostKey(newHostKey, "Hosts 映射");
+    if (!keyRes.ok) {
+      setFormError(keyRes.error);
+      return;
+    }
+    const valRes = validateHostValue(newHostValue, keyRes.key, "Hosts 映射");
+    if (!valRes.ok) {
+      setFormError(valRes.error);
+      return;
+    }
+    setHostRows((prev) => {
+      const existingIdx = prev.findIndex((r) => r.key.trim() === keyRes.key);
+      if (existingIdx !== -1) {
+        return prev.map((r, idx) => (idx === existingIdx ? { ...r, key: keyRes.key, value: valRes.value } : r));
+      }
+      return [...prev, { id: `host_row_${++hostRowCounter}`, key: keyRes.key, value: valRes.value }];
+    });
+    setNewHostKey("");
+    setNewHostValue("");
+    setFormError(null);
+  };
+
+  const handleUpdateHostRow = (id: string, field: "key" | "value", nextVal: string) => {
+    setHostRows((prev) => prev.map((r) => (r.id === id ? { ...r, [field]: nextVal } : r)));
+    setFormError(null);
+  };
+
+  const handleRemoveHostRow = (id: string) => {
+    setHostRows((prev) => prev.filter((r) => r.id !== id));
+    setFormError(null);
+  };
 
   const handleAddSkipProxyEntry = () => {
     const incoming = newSkipEntry
@@ -215,7 +343,12 @@ export function ProfileGeneralPanel({
 
   const handleSave = async () => {
     setFormError(null);
-    const validation = applyProfileGeneralPatch(makeDefaultProfileGeneral(), buildDraftPayload());
+    const hostsRes = resolveDraftHosts();
+    if (!hostsRes.ok) {
+      setFormError(hostsRes.error);
+      return;
+    }
+    const validation = applyProfileGeneralPatch(makeDefaultProfileGeneral(), buildDraftPayload(hostsRes.hosts));
     if (!validation.ok) {
       setFormError(validation.error);
       return;
@@ -525,7 +658,142 @@ export function ProfileGeneralPanel({
             </div>
           </div>
 
-          {/* Card 2: Surge [General] Custom Extra Lines */}
+          {/* Card 2: [Host] / Domain Resolution & Intranet DNS Mapping */}
+          <div className="surface-card" style={{ gap: 12 }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <span style={{ fontSize: 14, fontWeight: 600 }}>[Host] / 域名解析映射</span>
+                <span className="badge mono">{activeHostCount} 条</span>
+              </div>
+              <button type="button" className="link-btn" onClick={handleToggleHostsMode}>
+                {hostsRawMode ? "切换列表模式" : "切换文本编辑"}
+              </button>
+            </div>
+
+            {hostsRawMode ? (
+              <textarea
+                className="textarea mono"
+                rows={5}
+                style={{ fontSize: 12, lineHeight: "18px" }}
+                value={hostsText}
+                onChange={(e) => {
+                  setHostsText(e.target.value);
+                  setFormError(null);
+                }}
+                placeholder={[
+                  "# 每行一条：域名或通配符 = 目标 IP 或 server:<DNS>",
+                  "*.byted.org = server:10.1.0.2",
+                  "router.lan = 192.168.1.1",
+                ].join("\n")}
+              />
+            ) : (
+              <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+                {hostRows.length === 0 ? (
+                  <span style={{ fontSize: 12, color: "var(--color-subtle)" }}>
+                    当前为空（编译时将自动省略 Surge [Host] 段与 Stash hosts / dns.nameserver-policy）
+                  </span>
+                ) : (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                    {hostRows.map((row) => {
+                      const isDnsServer = isServerHostValue(row.value);
+                      return (
+                        <div key={row.id} className="host-entry-row">
+                          <input
+                            className="input mono"
+                            style={{ fontSize: 12 }}
+                            value={row.key}
+                            onChange={(e) => handleUpdateHostRow(row.id, "key", e.target.value)}
+                            placeholder="*.byted.org"
+                            aria-label="域名或通配符"
+                          />
+                          <span className="mono" style={{ fontSize: 12, color: "var(--color-muted)", textAlign: "center" }}>
+                            =
+                          </span>
+                          <input
+                            className="input mono"
+                            style={{ fontSize: 12 }}
+                            value={row.value}
+                            onChange={(e) => handleUpdateHostRow(row.id, "value", e.target.value)}
+                            placeholder="server:10.1.0.2 或 192.168.1.1"
+                            aria-label="目标 IP 或 DNS 服务器"
+                          />
+                          <span
+                            className={`badge mono ${isDnsServer ? "badge-primary" : ""}`}
+                            title={
+                              isDnsServer
+                                ? "Stash 将编译至 dns.nameserver-policy"
+                                : "Stash 将编译至顶层 hosts"
+                            }
+                          >
+                            {isDnsServer ? "DNS" : "HOST"}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn btn-ghost-danger btn-sm"
+                            onClick={() => handleRemoveHostRow(row.id)}
+                            title={`删除 ${row.key || "该条目"}`}
+                            aria-label={`删除 ${row.key || "该条目"}`}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+
+                <div
+                  className="host-add-row"
+                  style={{ paddingTop: hostRows.length > 0 ? 8 : 2, borderTop: hostRows.length > 0 ? "1px dashed var(--color-border)" : "none" }}
+                >
+                  <input
+                    className="input mono"
+                    style={{ fontSize: 12 }}
+                    value={newHostKey}
+                    onChange={(e) => {
+                      setNewHostKey(e.target.value);
+                      setFormError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddHostRow();
+                      }
+                    }}
+                    placeholder="域名或通配符，如 *.byted.org"
+                  />
+                  <span className="mono" style={{ fontSize: 12, color: "var(--color-muted)", textAlign: "center" }}>
+                    →
+                  </span>
+                  <input
+                    className="input mono"
+                    style={{ fontSize: 12 }}
+                    value={newHostValue}
+                    onChange={(e) => {
+                      setNewHostValue(e.target.value);
+                      setFormError(null);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        e.preventDefault();
+                        handleAddHostRow();
+                      }
+                    }}
+                    placeholder="server:10.1.0.2 或 192.168.1.1"
+                  />
+                  <button type="button" className="btn btn-sm" onClick={handleAddHostRow}>
+                    + 添加
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <span className="field-hint">
+              支持内网 DNS 分流（如 *.byted.org → server:10.1.0.2、server:https://...、server:system / server:syslib）与静态 IP（支持逗号分隔多 IP）/主机名。Surge 输出至 [Host] 段；Stash 自动将 server:&lt;DNS&gt; 编译至 dns.nameserver-policy，其余编译至顶层 hosts。
+            </span>
+          </div>
+
+          {/* Card 3: Surge [General] Custom Extra Lines */}
           <div className="surface-card" style={{ gap: 10 }}>
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <span style={{ fontSize: 14, fontWeight: 600 }}>Surge [General] 自定义追加 / 覆盖</span>

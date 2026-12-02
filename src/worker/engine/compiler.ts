@@ -7,6 +7,7 @@ import {
   deepMergePlainObjects,
   extractStashDnsNameservers,
   extractStashFakeIpFilterFromSkipProxy,
+  extractStashHostsAndNameserverPolicy,
   makeDefaultProfileGeneral,
   parseStashOverrideYaml,
   parseSurgeGeneralExtra,
@@ -642,6 +643,13 @@ export function buildSurgeGeneralSection(profileGeneral?: ProfileGeneralConfig):
   };
 }
 
+export function buildSurgeHostSection(profileGeneral?: ProfileGeneralConfig): string[] {
+  const pg = profileGeneral ?? makeDefaultProfileGeneral();
+  const entries = Object.entries(pg.hosts || {});
+  if (entries.length === 0) return [];
+  return entries.map(([key, value]) => `${key} = ${value}`);
+}
+
 export function buildStashGlobalSection(profileGeneral?: ProfileGeneralConfig): Record<string, unknown> {
   const pg = profileGeneral ?? makeDefaultProfileGeneral();
 
@@ -665,6 +673,8 @@ export function buildStashGlobalSection(profileGeneral?: ProfileGeneralConfig): 
     }
   }
 
+  const { staticHosts, nameserverPolicy } = extractStashHostsAndNameserverPolicy(pg.hosts || {});
+
   const baseDns: Record<string, unknown> = {
     enable: pg.stash.dns_enable,
     "enhanced-mode": pg.stash.dns_enhanced_mode,
@@ -672,6 +682,9 @@ export function buildStashGlobalSection(profileGeneral?: ProfileGeneralConfig): 
   };
   if (effectiveFakeIpFilter.length > 0 && pg.stash.dns_enable && pg.stash.dns_enhanced_mode === "fake-ip") {
     baseDns["fake-ip-filter"] = effectiveFakeIpFilter;
+  }
+  if (Object.keys(nameserverPolicy).length > 0) {
+    baseDns["nameserver-policy"] = nameserverPolicy;
   }
   if (!pg.ipv6) {
     baseDns.ipv6 = false;
@@ -683,6 +696,7 @@ export function buildStashGlobalSection(profileGeneral?: ProfileGeneralConfig): 
     mode: pg.stash.mode,
     "log-level": pg.stash.log_level,
     ...(!pg.ipv6 ? { ipv6: false } : {}),
+    ...(Object.keys(staticHosts).length > 0 ? { hosts: staticHosts } : {}),
     dns: baseDns,
   };
 
@@ -719,6 +733,7 @@ export function compileSurgeProfile(params: {
       : `${origin}/sub/${settings.sub_token}?target=surge${effectiveEnableVless ? "&vless=1" : ""}`;
   const activeNodes = nodes.filter((n) => n.status === "active");
   const generalSection = buildSurgeGeneralSection(settings.profile_general);
+  const hostLines = buildSurgeHostSection(settings.profile_general);
 
   const lines: string[] = [
     `#!MANAGED-CONFIG ${managedUrl} interval=${generalSection.managedInterval} strict=false`,
@@ -726,6 +741,7 @@ export function compileSurgeProfile(params: {
     "",
     "[General]",
     ...generalSection.lines,
+    ...(hostLines.length > 0 ? ["", "[Host]", ...hostLines] : []),
     "",
     "[Proxy]",
   ];
