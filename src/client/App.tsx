@@ -572,6 +572,15 @@ export function App() {
             onDeleteRule={async (id) => {
               await runAction(`/api/rules/${id}`, { method: "DELETE" }, "已删除规则");
             }}
+            onSaveProfileGeneral={async (payload) => {
+              return runAction(
+                "/api/settings",
+                { method: "PUT", body: JSON.stringify(payload) },
+                payload.reset_profile_general
+                  ? "已恢复客户端全局配置为默认值，编译产物已刷新"
+                  : "已保存客户端全局配置，编译产物已实时刷新"
+              );
+            }}
             onPublish={async () => {
               await runAction(
                 "/api/publish",

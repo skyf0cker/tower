@@ -1,5 +1,6 @@
 import { matchNodesForGroup } from "../shared/groupMatcher";
 import { generateHighEntropyMcpToken, generateHighEntropySubToken } from "../shared/hmac";
+import { hydrateProfileGeneral, makeDefaultProfileGeneral } from "../shared/profileGeneral";
 import type {
   AccessLogItem,
   AdminAuthInfo,
@@ -114,6 +115,7 @@ function makeDefaultSettings(): TowerSettings {
     cron_interval_min: 30,
     last_full_sync_at: null,
     revision: 1,
+    profile_general: makeDefaultProfileGeneral(),
   };
 }
 
@@ -165,6 +167,14 @@ export async function getSettings(db: D1Database): Promise<TowerSettings> {
   }
 
   const lastSyncNum = map.last_full_sync_at ? Number(map.last_full_sync_at) : 0;
+  let profileGeneral = makeDefaultProfileGeneral();
+  if (map.profile_general) {
+    try {
+      profileGeneral = hydrateProfileGeneral(JSON.parse(map.profile_general));
+    } catch {
+      profileGeneral = makeDefaultProfileGeneral();
+    }
+  }
   return {
     sub_token: map.sub_token || generateRandomToken(),
     mcp_token: mcpToken,
@@ -177,18 +187,34 @@ export async function getSettings(db: D1Database): Promise<TowerSettings> {
     cron_interval_min: map.cron_interval_min ? Number(map.cron_interval_min) : 30,
     last_full_sync_at: lastSyncNum > 0 ? lastSyncNum : null,
     revision: map.revision ? Number(map.revision) : 1,
+    profile_general: profileGeneral,
   };
 }
 
 export async function saveSettings(db: D1Database, settings: Partial<TowerSettings>): Promise<TowerSettings> {
   const existingRows = await db.prepare(`SELECT COUNT(*) as cnt FROM settings`).first<{ cnt: number }>();
   const base = existingRows && existingRows.cnt > 0 ? await getSettings(db) : makeDefaultSettings();
-  const merged: TowerSettings = { ...base, ...settings };
+  const mergedProfileGeneral = settings.profile_general
+    ? {
+        ...base.profile_general,
+        ...settings.profile_general,
+        stash: {
+          ...base.profile_general.stash,
+          ...(settings.profile_general.stash || {}),
+        },
+      }
+    : base.profile_general;
+  const merged: TowerSettings = {
+    ...base,
+    ...settings,
+    profile_general: mergedProfileGeneral,
+  };
   const now = Date.now();
   for (const [k, v] of Object.entries(merged)) {
+    const serialized = v === null ? "0" : typeof v === "object" ? JSON.stringify(v) : String(v);
     await db
       .prepare(`INSERT OR REPLACE INTO settings (key, value, updated_at) VALUES (?, ?, ?)`)
-      .bind(k, v === null ? "0" : String(v), now)
+      .bind(k, serialized, now)
       .run();
   }
   return merged;

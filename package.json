@@ -11,7 +11,8 @@
     "deploy": "npm run build && wrangler deploy",
     "db:migrate:local": "wrangler d1 migrations apply tower-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply tower-db --remote",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "esbuild tests/client-global-config.test.ts --bundle --platform=node --format=esm --packages=external --alias:cloudflare:sockets=./tests/cloudflare-sockets-stub.ts --outfile=dist/.test-bundle.mjs && node --test dist/.test-bundle.mjs"
   },
   "dependencies": {
     "@reclaimprotocol/tls": "^0.1.5",

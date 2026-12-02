@@ -5,6 +5,7 @@ import {
   generateHighEntropySubToken,
   timingSafeEqualStr,
 } from "../shared/hmac";
+import { applyProfileGeneralPatch, isPlainObject, makeDefaultProfileGeneral } from "../shared/profileGeneral";
 import type { AdminAuthInfo } from "../shared/types";
 import {
   type AuthEnv,
@@ -181,9 +182,10 @@ app.get("/sub/:token", async (c) => {
     latency_ms: Math.max(1, Date.now() - start),
   });
 
+  const updateHours = Math.max(1, Math.round(settings.profile_general.managed_interval / 3600));
   const headers: Record<string, string> = {
     "content-type": "text/plain; charset=utf-8",
-    "profile-update-interval": "12",
+    "profile-update-interval": String(updateHours),
     "content-disposition": `inline; filename="${filename}"`,
     ...DELIVERY_SECURITY_HEADERS,
   };
@@ -642,9 +644,29 @@ app.delete("/api/subscriptions/:id", async (c) => {
   return c.json(await buildDashboardSnapshot(c.env.DB, new URL(c.req.url).origin, c.get("authStatus")));
 });
 
+app.get("/api/settings", async (c) => {
+  const settings = await getSettings(c.env.DB);
+  return c.json(settings, 200, DELIVERY_SECURITY_HEADERS);
+});
+
 app.put("/api/settings", async (c) => {
-  const body = await c.req.json<Record<string, unknown>>();
+  const rawBody = await c.req.json<unknown>().catch(() => null);
+  if (!isPlainObject(rawBody)) {
+    return c.json({ error: "请求体必须是合法的 JSON 对象" }, 400);
+  }
+  const body = rawBody;
   const current = await getSettings(c.env.DB);
+
+  let nextProfileGeneral =
+    body.reset_profile_general === true ? makeDefaultProfileGeneral() : current.profile_general;
+  if (body.profile_general !== undefined) {
+    const patchResult = applyProfileGeneralPatch(nextProfileGeneral, body.profile_general);
+    if (!patchResult.ok) {
+      return c.json({ error: patchResult.error }, 400);
+    }
+    nextProfileGeneral = patchResult.value;
+  }
+
   await saveSettings(c.env.DB, {
     rename_template: typeof body.rename_template === "string" ? body.rename_template : current.rename_template,
     exclude_regex: typeof body.exclude_regex === "string" ? body.exclude_regex : current.exclude_regex,
@@ -652,7 +674,8 @@ app.put("/api/settings", async (c) => {
     dedup_enabled: typeof body.dedup_enabled === "boolean" ? body.dedup_enabled : current.dedup_enabled,
     ua_guard_enabled: typeof body.ua_guard_enabled === "boolean" ? body.ua_guard_enabled : current.ua_guard_enabled,
     strict_client_ua: typeof body.strict_client_ua === "boolean" ? body.strict_client_ua : current.strict_client_ua,
-    revision: body.bump_revision ? current.revision + 1 : current.revision,
+    revision: body.bump_revision === true ? current.revision + 1 : current.revision,
+    profile_general: nextProfileGeneral,
   });
   if (
     typeof body.rename_template === "string" ||

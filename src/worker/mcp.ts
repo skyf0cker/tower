@@ -1,5 +1,14 @@
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import { matchNodesForGroup } from "../shared/groupMatcher";
+import {
+  DEFAULT_PROFILE_GENERAL,
+  STASH_DNS_ENHANCED_MODES,
+  STASH_LOG_LEVELS,
+  STASH_MODES,
+  SURGE_LOG_LEVELS,
+  applyProfileGeneralPatch,
+  makeDefaultProfileGeneral,
+} from "../shared/profileGeneral";
 import type {
   PolicyGroup,
   ProxyNode,
@@ -19,6 +28,8 @@ import {
   upsertPolicyGroupsFromBundle,
 } from "./db";
 import {
+  buildStashGlobalSection,
+  buildSurgeGeneralSection,
   clashProxyToSurgeRhs,
   compileSingleNodePreview,
   compileStashYaml,
@@ -84,7 +95,7 @@ const MCP_TOOLS: McpToolDefinition[] = [
   {
     name: "get_platform_state",
     description:
-      "获取 Tower 平台当前配置状态，包括全局清洗设置、修订版本 revision、节点流水线统计、所有策略组（含匹配节点数）、分流规则列表以及订阅源摘要（敏感 URL/Proxy/Token 默认脱敏）。",
+      "获取 Tower 平台当前配置状态，包括全局清洗设置、客户端全局配置（profile_general：Surge [General] / Stash 顶层与 DNS 配置）、修订版本 revision、节点流水线统计、所有策略组（含匹配节点数）、分流规则列表以及订阅源摘要（敏感 URL/Proxy/Token 默认脱敏）。",
     inputSchema: {
       type: "object",
       properties: {
@@ -439,9 +450,27 @@ const MCP_TOOLS: McpToolDefinition[] = [
     },
   },
   {
+    name: "get_settings",
+    description:
+      "获取 Tower 当前完整设置，包括节点清洗参数、安全守卫以及客户端全局配置（profile_general：skip_proxy、dns_server、encrypted_dns_server、ipv6、loglevel、测速 URL、managed_interval、surge_general_extra 与 stash 顶层/DNS 配置），并附带当前生效的 Surge [General] 与 Stash 顶层编译结果预览。",
+    inputSchema: {
+      type: "object",
+      properties: {
+        include_defaults: {
+          type: "boolean",
+          description: "是否返回客户端全局配置默认值参考（默认 true）。",
+        },
+        include_compiled_preview: {
+          type: "boolean",
+          description: "是否返回当前生效的 Surge [General] 与 Stash 顶层/DNS 编译结果（默认 true）。",
+        },
+      },
+    },
+  },
+  {
     name: "update_settings",
     description:
-      "更新平台节点清洗与安全策略设置（重命名模板、排除正则、最大倍率、入口去重、UA 守卫等）。修改清洗参数时会自动重建节点池。",
+      "更新平台节点清洗、安全策略与客户端全局配置（profile_general：Surge #!MANAGED-CONFIG / [General] 与 Stash / Clash.Meta 顶层与 DNS 配置）。所有字段均支持局部合并更新，未传入的字段保持原值；传 reset_profile_general: true 可恢复客户端全局配置默认项。修改清洗参数时会自动重建节点池。",
     inputSchema: {
       type: "object",
       properties: {
@@ -472,6 +501,125 @@ const MCP_TOOLS: McpToolDefinition[] = [
         bump_revision: {
           type: "boolean",
           description: "是否同时递增修订版本 revision。",
+        },
+        reset_profile_general: {
+          type: "boolean",
+          description: "是否将客户端全局配置（profile_general）重置为默认值（默认 false）。若同时传入 profile_general，则先重置再应用局部覆盖。",
+        },
+        profile_general: {
+          type: "object",
+          description:
+            "客户端全局配置局部更新对象（仅传入需要修改的字段即可，未传字段保持不变）。修改后立即对 /sub/:token 与 compile_profile 生效。",
+          properties: {
+            skip_proxy: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description:
+                "整体设置 Surge [General] skip-proxy（逗号分隔字符串或字符串数组，默认 '127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local'）。若修改为非默认值，其中的域名条目会自动联动到 Stash dns.fake-ip-filter。",
+            },
+            skip_proxy_add: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description: "向当前 skip_proxy 增量追加条目（支持逗号分隔字符串或数组，自动去重，不覆盖现有项）。",
+            },
+            skip_proxy_remove: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description: "从当前 skip_proxy 中移除指定条目（支持逗号分隔字符串或数组，精确匹配）。",
+            },
+            dns_server: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description:
+                "Surge [General] dns-server（逗号分隔字符串或数组，至少 1 项，默认 '223.5.5.5, 119.29.29.29, system'）。当 stash.dns_nameserver 为空时自动继承并过滤 Surge 专属关键字如 system。",
+            },
+            encrypted_dns_server: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description:
+                "Surge [General] encrypted-dns-server（默认 'https://dns.alidns.com/dns-query'；传空字符串可省略该行）。",
+            },
+            ipv6: {
+              type: "boolean",
+              description: "是否启用 IPv6（默认 true）。",
+            },
+            loglevel: {
+              type: "string",
+              enum: [...SURGE_LOG_LEVELS],
+              description: "Surge 日志级别：verbose / info / notify / warning（默认 notify）。",
+            },
+            proxy_test_url: {
+              type: "string",
+              description:
+                "代理测速 URL（必须为 http(s)://，默认 'http://cp.cloudflare.com/generate_204'），同时复用于 Surge 与 Stash 策略组测速 URL。",
+            },
+            internet_test_url: {
+              type: "string",
+              description:
+                "互联网连通性检测 URL（必须为 http(s)://，默认 'http://connectivitycheck.platform.hicloud.com/generate_204'）。",
+            },
+            test_timeout: {
+              type: "integer",
+              minimum: 1,
+              maximum: 60,
+              description: "测速超时时间（秒，整数 1~60，默认 3）。",
+            },
+            managed_interval: {
+              type: "integer",
+              minimum: 60,
+              maximum: 604800,
+              description: "Surge #!MANAGED-CONFIG 更新间隔（秒，整数 60~604800，默认 43200 即 12 小时）。",
+            },
+            surge_general_extra: {
+              oneOf: [{ type: "string" }, { type: "array", items: { type: "string" } }],
+              description:
+                "Surge [General] 自定义追加/覆盖行（多行字符串或行数组，每行需为 'key = value' 或注释；禁止注入 '[Section]' 或 '#!'；与结构化字段同名 key 会覆盖并自动去重）。",
+            },
+            stash: {
+              type: "object",
+              description: "Stash / Clash.Meta 顶层与 DNS 配置（支持局部更新）。",
+              properties: {
+                mixed_port: {
+                  type: "integer",
+                  minimum: 1,
+                  maximum: 65535,
+                  description: "Stash mixed-port 混合代理端口（1~65535，默认 7890）。",
+                },
+                allow_lan: {
+                  type: "boolean",
+                  description: "Stash allow-lan 是否允许局域网连接（默认 true）。",
+                },
+                mode: {
+                  type: "string",
+                  enum: [...STASH_MODES],
+                  description: "Stash 代理模式：rule / global / direct（默认 rule）。",
+                },
+                log_level: {
+                  type: "string",
+                  enum: [...STASH_LOG_LEVELS],
+                  description: "Stash log-level：silent / error / warning / info / debug（默认 info）。",
+                },
+                dns_enable: {
+                  type: "boolean",
+                  description: "Stash dns.enable 是否启用内置 DNS（默认 true）。",
+                },
+                dns_enhanced_mode: {
+                  type: "string",
+                  enum: [...STASH_DNS_ENHANCED_MODES],
+                  description: "Stash dns.enhanced-mode：fake-ip 或 redir-host（默认 fake-ip）。",
+                },
+                dns_nameserver: {
+                  oneOf: [{ type: "array", items: { type: "string" } }, { type: "string" }],
+                  description:
+                    "Stash dns.nameserver 显式列表（默认 []；留空时自动继承 profile_general.dns_server 并过滤 Surge 专属关键字如 system）。",
+                },
+                dns_fake_ip_filter: {
+                  oneOf: [{ type: "array", items: { type: "string" } }, { type: "string" }],
+                  description: "Stash dns.fake-ip-filter 显式域名过滤列表（默认 []；传空数组可清空显式项）。",
+                },
+                override_yaml: {
+                  oneOf: [{ type: "string" }, { type: "object" }],
+                  description:
+                    "Stash 自定义 YAML 覆盖（合法 YAML 映射字符串或 JSON 对象；dns 字段会深度合并，禁止覆盖 proxies / proxy-groups / rule-providers / rules；传空字符串清空）。",
+                },
+              },
+            },
+          },
         },
       },
     },
@@ -1998,8 +2146,46 @@ async function executeTool(
       });
     }
 
+    case "get_settings": {
+      const settings = await getSettings(db);
+      const includeDefaults = args.include_defaults !== false;
+      const includePreview = args.include_compiled_preview !== false;
+      const surgeGeneral = includePreview ? buildSurgeGeneralSection(settings.profile_general) : null;
+      const stashGlobal = includePreview ? buildStashGlobalSection(settings.profile_general) : null;
+
+      return toolOk({
+        settings: {
+          ...settings,
+          sub_token: maskToken(settings.sub_token),
+          mcp_token: maskToken(settings.mcp_token),
+        },
+        ...(includeDefaults ? { defaults: { profile_general: DEFAULT_PROFILE_GENERAL } } : {}),
+        ...(includePreview && surgeGeneral && stashGlobal
+          ? {
+              effective_preview: {
+                managed_interval: surgeGeneral.managedInterval,
+                surge_general: ["[General]", ...surgeGeneral.lines].join("\n"),
+                stash_global: stashGlobal,
+              },
+            }
+          : {}),
+      });
+    }
+
     case "update_settings": {
       const current = await getSettings(db);
+      const resetProfileGeneral = args.reset_profile_general === true;
+      let nextProfileGeneral = resetProfileGeneral ? makeDefaultProfileGeneral() : current.profile_general;
+      const profileGeneralUpdated = resetProfileGeneral || args.profile_general !== undefined;
+
+      if (args.profile_general !== undefined) {
+        const patchResult = applyProfileGeneralPatch(nextProfileGeneral, args.profile_general);
+        if (!patchResult.ok) {
+          return toolError(`参数校验失败：${patchResult.error}`);
+        }
+        nextProfileGeneral = patchResult.value;
+      }
+
       const next = await saveSettings(db, {
         rename_template: typeof args.rename_template === "string" ? args.rename_template : current.rename_template,
         exclude_regex: typeof args.exclude_regex === "string" ? args.exclude_regex : current.exclude_regex,
@@ -2008,6 +2194,7 @@ async function executeTool(
         ua_guard_enabled: typeof args.ua_guard_enabled === "boolean" ? args.ua_guard_enabled : current.ua_guard_enabled,
         strict_client_ua: typeof args.strict_client_ua === "boolean" ? args.strict_client_ua : current.strict_client_ua,
         revision: args.bump_revision === true ? current.revision + 1 : current.revision,
+        profile_general: nextProfileGeneral,
       });
 
       const needsRebuild =
@@ -2022,14 +2209,27 @@ async function executeTool(
         pipelineStats = computePipelineStats(await listNodes(db));
       }
 
+      const surgeGeneral = profileGeneralUpdated ? buildSurgeGeneralSection(next.profile_general) : null;
+      const stashGlobal = profileGeneralUpdated ? buildStashGlobalSection(next.profile_general) : null;
+
       return toolOk({
         settings: {
           ...next,
           sub_token: maskToken(next.sub_token),
           mcp_token: maskToken(next.mcp_token),
         },
+        profile_general_updated: profileGeneralUpdated,
         node_pool_rebuilt: needsRebuild,
         pipeline: pipelineStats,
+        ...(surgeGeneral && stashGlobal
+          ? {
+              effective_preview: {
+                managed_interval: surgeGeneral.managedInterval,
+                surge_general: ["[General]", ...surgeGeneral.lines].join("\n"),
+                stash_global: stashGlobal,
+              },
+            }
+          : {}),
       });
     }
 

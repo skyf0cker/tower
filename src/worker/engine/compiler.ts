@@ -1,7 +1,23 @@
 import { stringify as stringifyYaml } from "yaml";
 import { matchNodesForGroup } from "../../shared/groupMatcher";
 import { deriveRuleSetSignature } from "../../shared/hmac";
-import type { PolicyGroup, ProxyNode, RoutingRule, TowerSettings } from "../../shared/types";
+import {
+  DEFAULT_PROFILE_GENERAL,
+  RESERVED_STASH_TOP_KEYS,
+  deepMergePlainObjects,
+  extractStashDnsNameservers,
+  extractStashFakeIpFilterFromSkipProxy,
+  makeDefaultProfileGeneral,
+  parseStashOverrideYaml,
+  parseSurgeGeneralExtra,
+} from "../../shared/profileGeneral";
+import type {
+  PolicyGroup,
+  ProfileGeneralConfig,
+  ProxyNode,
+  RoutingRule,
+  TowerSettings,
+} from "../../shared/types";
 
 const BUILTIN_TARGETS = new Set(["DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP"]);
 const SURGE_BUILTIN_RULESETS = new Set(["SYSTEM", "LAN"]);
@@ -563,6 +579,129 @@ function resolveGroupMemberNames(
   return members.length > 0 ? members : ["DIRECT"];
 }
 
+export function buildSurgeGeneralSection(profileGeneral?: ProfileGeneralConfig): {
+  lines: string[];
+  proxyTestUrl: string;
+  managedInterval: number;
+} {
+  const pg = profileGeneral ?? makeDefaultProfileGeneral();
+  const parsedExtra = pg.surge_general_extra.trim() ? parseSurgeGeneralExtra(pg.surge_general_extra) : null;
+  const extraLines = parsedExtra && parsedExtra.ok ? parsedExtra.lines : [];
+  const extraOverrides = parsedExtra && parsedExtra.ok ? parsedExtra.overrides : new Map<string, { key: string; value: string }>();
+
+  const structuredEntries: Array<{ key: string; value: string; omitWhenEmpty?: boolean }> = [
+    { key: "loglevel", value: pg.loglevel },
+    { key: "ipv6", value: String(pg.ipv6) },
+    { key: "dns-server", value: pg.dns_server, omitWhenEmpty: true },
+    { key: "encrypted-dns-server", value: pg.encrypted_dns_server, omitWhenEmpty: true },
+    { key: "skip-proxy", value: pg.skip_proxy, omitWhenEmpty: true },
+    { key: "proxy-test-url", value: pg.proxy_test_url },
+    { key: "internet-test-url", value: pg.internet_test_url },
+    { key: "test-timeout", value: String(pg.test_timeout) },
+  ];
+
+  const consumedKeys = new Set<string>();
+  const lines: string[] = [];
+
+  for (const entry of structuredEntries) {
+    const keyLower = entry.key.toLowerCase();
+    const override = extraOverrides.get(keyLower);
+    if (override) {
+      lines.push(`${entry.key} = ${override.value}`);
+      consumedKeys.add(keyLower);
+    } else if (!entry.omitWhenEmpty || entry.value.trim().length > 0) {
+      lines.push(`${entry.key} = ${entry.value}`);
+    }
+  }
+
+  const lastIdxByKey = new Map<string, number>();
+  extraLines.forEach((line, idx) => {
+    if (line.kind === "kv" && line.keyLower) {
+      lastIdxByKey.set(line.keyLower, idx);
+    }
+  });
+
+  extraLines.forEach((line, idx) => {
+    if (line.kind === "comment") {
+      lines.push(line.raw);
+    } else if (line.kind === "kv" && line.keyLower && line.key && line.value) {
+      if (consumedKeys.has(line.keyLower)) return;
+      if (lastIdxByKey.get(line.keyLower) !== idx) return;
+      lines.push(`${line.key} = ${line.value}`);
+    }
+  });
+
+  const overrideProxyTestUrl = extraOverrides.get("proxy-test-url")?.value;
+  const proxyTestUrl =
+    overrideProxyTestUrl && !/[\s,]/.test(overrideProxyTestUrl) ? overrideProxyTestUrl : pg.proxy_test_url;
+
+  return {
+    lines,
+    proxyTestUrl,
+    managedInterval: pg.managed_interval,
+  };
+}
+
+export function buildStashGlobalSection(profileGeneral?: ProfileGeneralConfig): Record<string, unknown> {
+  const pg = profileGeneral ?? makeDefaultProfileGeneral();
+
+  let effectiveNameservers: string[];
+  if (pg.stash.dns_nameserver.length > 0) {
+    const filtered = pg.stash.dns_nameserver.filter((entry) => {
+      const lower = entry.toLowerCase();
+      return lower !== "system" && lower !== "localhost" && lower !== "doh";
+    });
+    effectiveNameservers = filtered.length > 0 ? filtered : extractStashDnsNameservers(pg.dns_server);
+  } else {
+    effectiveNameservers = extractStashDnsNameservers(pg.dns_server);
+  }
+
+  const effectiveFakeIpFilter: string[] = [...pg.stash.dns_fake_ip_filter];
+  if (pg.skip_proxy !== DEFAULT_PROFILE_GENERAL.skip_proxy) {
+    for (const domain of extractStashFakeIpFilterFromSkipProxy(pg.skip_proxy)) {
+      if (!effectiveFakeIpFilter.includes(domain)) {
+        effectiveFakeIpFilter.push(domain);
+      }
+    }
+  }
+
+  const baseDns: Record<string, unknown> = {
+    enable: pg.stash.dns_enable,
+    "enhanced-mode": pg.stash.dns_enhanced_mode,
+    nameserver: effectiveNameservers,
+  };
+  if (effectiveFakeIpFilter.length > 0 && pg.stash.dns_enable && pg.stash.dns_enhanced_mode === "fake-ip") {
+    baseDns["fake-ip-filter"] = effectiveFakeIpFilter;
+  }
+  if (!pg.ipv6) {
+    baseDns.ipv6 = false;
+  }
+
+  const baseTop: Record<string, unknown> = {
+    "mixed-port": pg.stash.mixed_port,
+    "allow-lan": pg.stash.allow_lan,
+    mode: pg.stash.mode,
+    "log-level": pg.stash.log_level,
+    ...(!pg.ipv6 ? { ipv6: false } : {}),
+    dns: baseDns,
+  };
+
+  if (pg.stash.override_yaml.trim()) {
+    const parsedOverride = parseStashOverrideYaml(pg.stash.override_yaml);
+    if (parsedOverride.ok && parsedOverride.data) {
+      const safeOverride: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(parsedOverride.data)) {
+        if (!RESERVED_STASH_TOP_KEYS.has(k)) {
+          safeOverride[k] = v;
+        }
+      }
+      return deepMergePlainObjects(baseTop, safeOverride);
+    }
+  }
+
+  return baseTop;
+}
+
 export function compileSurgeProfile(params: {
   origin: string;
   settings: TowerSettings;
@@ -579,20 +718,14 @@ export function compileSurgeProfile(params: {
       ? `${origin}/sub/${settings.sub_token}?target=surge6${effectiveEnableVless ? "" : "&vless=0"}`
       : `${origin}/sub/${settings.sub_token}?target=surge${effectiveEnableVless ? "&vless=1" : ""}`;
   const activeNodes = nodes.filter((n) => n.status === "active");
+  const generalSection = buildSurgeGeneralSection(settings.profile_general);
 
   const lines: string[] = [
-    `#!MANAGED-CONFIG ${managedUrl} interval=43200 strict=false`,
+    `#!MANAGED-CONFIG ${managedUrl} interval=${generalSection.managedInterval} strict=false`,
     `# Generated by Tower · ${effectiveEnableVless ? "Surge 6 (VLESS)" : "Surge 5"} · Revision v${settings.revision}`,
     "",
     "[General]",
-    "loglevel = notify",
-    "ipv6 = true",
-    "dns-server = 223.5.5.5, 119.29.29.29, system",
-    "encrypted-dns-server = https://dns.alidns.com/dns-query",
-    "skip-proxy = 127.0.0.1, 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12, localhost, *.local",
-    "proxy-test-url = http://cp.cloudflare.com/generate_204",
-    "internet-test-url = http://connectivitycheck.platform.hicloud.com/generate_204",
-    "test-timeout = 3",
+    ...generalSection.lines,
     "",
     "[Proxy]",
   ];
@@ -637,7 +770,7 @@ export function compileSurgeProfile(params: {
       lines.push(`${g.name} = select, ${members.join(", ")}`);
     } else {
       lines.push(
-        `${g.name} = ${mode}, ${members.join(", ")}, url=http://cp.cloudflare.com/generate_204, interval=${g.interval_sec}, tolerance=${g.tolerance_ms}`
+        `${g.name} = ${mode}, ${members.join(", ")}, url=${generalSection.proxyTestUrl}, interval=${g.interval_sec}, tolerance=${g.tolerance_ms}`
       );
     }
   }
@@ -718,6 +851,8 @@ export function compileStashYaml(params: {
 
   const allGroupNames = new Set(effectiveGroups.map((g) => g.name));
 
+  const pg = settings.profile_general ?? makeDefaultProfileGeneral();
+
   const proxyGroups = effectiveGroups.map((g) => {
     const members = resolveGroupMemberNames(g, allGroupNames, activeNodes, allowedClashSet).map((m) =>
       m === "REJECT-DROP" ? "REJECT" : m
@@ -732,7 +867,7 @@ export function compileStashYaml(params: {
     return {
       name: g.name,
       type: g.type === "smart" ? "url-test" : g.type,
-      url: "http://cp.cloudflare.com/generate_204",
+      url: pg.proxy_test_url,
       interval: g.interval_sec,
       tolerance: g.tolerance_ms,
       proxies: members,
@@ -786,16 +921,10 @@ export function compileStashYaml(params: {
     yamlRules.push(`MATCH,${defaultFallback}`);
   }
 
+  const stashGlobal = buildStashGlobalSection(pg);
+
   return stringifyYaml({
-    "mixed-port": 7890,
-    "allow-lan": true,
-    mode: "rule",
-    "log-level": "info",
-    dns: {
-      enable: true,
-      "enhanced-mode": "fake-ip",
-      nameserver: ["223.5.5.5", "119.29.29.29"],
-    },
+    ...stashGlobal,
     proxies,
     "proxy-groups": proxyGroups,
     ...(Object.keys(ruleProviders).length > 0 ? { "rule-providers": ruleProviders } : {}),

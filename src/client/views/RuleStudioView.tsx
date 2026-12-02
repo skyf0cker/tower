@@ -5,8 +5,15 @@ import {
   matchNodesForGroup,
   parseSimpleRegionRegex,
 } from "../../shared/groupMatcher";
-import type { DashboardSnapshot, PolicyGroup, RoutingRule, SimulationResult } from "../../shared/types";
+import type {
+  DashboardSnapshot,
+  PolicyGroup,
+  ProfileGeneralConfig,
+  RoutingRule,
+  SimulationResult,
+} from "../../shared/types";
 import { SearchIcon } from "../icons";
+import { ProfileGeneralPanel } from "./ProfileGeneralPanel";
 
 interface Props {
   data: DashboardSnapshot;
@@ -51,6 +58,10 @@ interface Props {
   ) => Promise<void>;
   onPatchRule: (id: string, payload: { enabled?: boolean; target_policy?: string }) => Promise<void>;
   onDeleteRule: (id: string) => Promise<void>;
+  onSaveProfileGeneral: (payload: {
+    profile_general?: ProfileGeneralConfig;
+    reset_profile_general?: boolean;
+  }) => Promise<boolean>;
   onPublish: () => Promise<void>;
 }
 
@@ -78,9 +89,10 @@ export function RuleStudioView({
   onUpdateRule,
   onPatchRule,
   onDeleteRule,
+  onSaveProfileGeneral,
   onPublish,
 }: Props) {
-  const [studioTab, setStudioTab] = useState<"groups" | "all-rules" | "preview">("groups");
+  const [studioTab, setStudioTab] = useState<"groups" | "all-rules" | "general" | "preview">("groups");
 
   // Selected group in Master-Detail ("BUILTIN:DIRECT", "BUILTIN:REJECT-DROP", or group.id)
   const [selectedKey, setSelectedKey] = useState<string>(
@@ -512,6 +524,14 @@ export function RuleStudioView({
             onClick={() => setStudioTab("all-rules")}
           >
             全局规则优先级总表 ({data.rules.length})
+          </button>
+          <button
+            type="button"
+            className={`segmented-btn ${studioTab === "general" ? "active" : ""}`}
+            style={{ padding: "6px 14px" }}
+            onClick={() => setStudioTab("general")}
+          >
+            客户端全局配置
           </button>
           <button
             type="button"
@@ -1296,7 +1316,22 @@ export function RuleStudioView({
       )}
 
       {/* ============================================================
-          MODE 3: Route Hit Simulator & Compiled Config Preview
+          MODE 3: Client Global Profile Settings (Surge [General] & Stash)
+          ============================================================ */}
+      {studioTab === "general" && (
+        <ProfileGeneralPanel
+          data={data}
+          busy={busy}
+          onSaveProfileGeneral={onSaveProfileGeneral}
+          onOpenFullPreview={() => {
+            setStudioTab("preview");
+            onSimulate(simInput).then(setSimResult).catch(() => {});
+          }}
+        />
+      )}
+
+      {/* ============================================================
+          MODE 4: Route Hit Simulator & Compiled Config Preview
           ============================================================ */}
       {studioTab === "preview" && (
         <div className="view-scroll-body">

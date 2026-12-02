@@ -1,3 +1,34 @@
+export type SurgeLogLevel = "verbose" | "info" | "notify" | "warning";
+export type StashMode = "rule" | "global" | "direct";
+export type StashLogLevel = "silent" | "error" | "warning" | "info" | "debug";
+export type StashDnsEnhancedMode = "fake-ip" | "redir-host";
+
+export interface StashProfileConfig {
+  mixed_port: number;
+  allow_lan: boolean;
+  mode: StashMode;
+  log_level: StashLogLevel;
+  dns_enable: boolean;
+  dns_enhanced_mode: StashDnsEnhancedMode;
+  dns_nameserver: string[];
+  dns_fake_ip_filter: string[];
+  override_yaml: string;
+}
+
+export interface ProfileGeneralConfig {
+  skip_proxy: string;
+  dns_server: string;
+  encrypted_dns_server: string;
+  ipv6: boolean;
+  loglevel: SurgeLogLevel;
+  proxy_test_url: string;
+  internet_test_url: string;
+  test_timeout: number;
+  managed_interval: number;
+  surge_general_extra: string;
+  stash: StashProfileConfig;
+}
+
 export interface TowerSettings {
   sub_token: string;
   mcp_token: string;
@@ -10,6 +41,7 @@ export interface TowerSettings {
   cron_interval_min: number;
   last_full_sync_at: number | null;
   revision: number;
+  profile_general: ProfileGeneralConfig;
 }
 
 export interface AdminAuthInfo {
