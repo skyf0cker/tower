@@ -23,6 +23,18 @@ import type {
 const BUILTIN_TARGETS = new Set(["DIRECT", "REJECT", "REJECT-DROP", "REJECT-TINYGIF", "REJECT-NO-DROP"]);
 const SURGE_BUILTIN_RULESETS = new Set(["SYSTEM", "LAN"]);
 
+// Clash/mihomo 与 Surge 的规则类型并不完全一致：能等价转换的做映射，
+// 没有等价物的（USER-AGENT、URL-REGEX）在 Clash 产物中跳过，避免生成内核无法加载的配置。
+const CLASH_RULE_TYPE_MAP: Record<string, string> = {
+  "DEST-PORT": "DST-PORT",
+};
+const CLASH_UNSUPPORTED_RULE_TYPES = new Set(["USER-AGENT", "URL-REGEX"]);
+
+function toClashRuleType(ruleType: string): string | null {
+  if (CLASH_UNSUPPORTED_RULE_TYPES.has(ruleType)) return null;
+  return CLASH_RULE_TYPE_MAP[ruleType] ?? ruleType;
+}
+
 function normalizeTargetPolicy(rawTarget: string): string {
   return rawTarget.replace(/^["']|["']$/g, "").trim();
 }
@@ -817,10 +829,9 @@ export function compileSurgeProfile(params: {
         const url = buildRuleSetUrl(origin, settings.sub_token, r.payload);
         lines.push(`RULE-SET,${url},${target}${r.no_resolve ? ",no-resolve" : ""}`);
       }
-    } else if (r.rule_type === "GEOIP") {
-      lines.push(`GEOIP,${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
     } else {
-      lines.push(`${r.rule_type},${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
+      const surgeType = r.rule_type === "DST-PORT" ? "DEST-PORT" : r.rule_type;
+      lines.push(`${surgeType},${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
     }
   }
 
@@ -921,10 +932,10 @@ export function compileStashYaml(params: {
         };
         yamlRules.push(`RULE-SET,${providerKey},${target}${r.no_resolve ? ",no-resolve" : ""}`);
       }
-    } else if (r.rule_type === "GEOIP") {
-      yamlRules.push(`GEOIP,${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
     } else {
-      yamlRules.push(`${r.rule_type},${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
+      const clashType = toClashRuleType(r.rule_type);
+      if (!clashType) continue;
+      yamlRules.push(`${clashType},${r.payload},${target}${r.no_resolve ? ",no-resolve" : ""}`);
     }
   }
 

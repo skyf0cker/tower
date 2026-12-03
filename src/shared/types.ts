@@ -123,6 +123,8 @@ export interface RoutingRule {
     | "DOMAIN"
     | "IP-CIDR"
     | "IP-CIDR6"
+    | "DEST-PORT"
+    | "DST-PORT"
     | "GEOIP"
     | "PROCESS-NAME"
     | "USER-AGENT"
