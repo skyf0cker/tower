@@ -371,8 +371,10 @@ export function extractStashDnsNameservers(dnsServerRaw: string): string[] {
   const valid: string[] = [];
   for (const entry of entries) {
     const lower = entry.toLowerCase();
-    // Filter out Surge-specific tokens unsupported by Stash / Clash.Meta
-    if (lower === "system" || lower === "localhost" || lower === "doh") continue;
+    // Filter out Surge-specific tokens unsupported by Stash / Clash.Meta.
+    // `system` is kept: mihomo and Stash both accept it, and it is the only
+    // reliable resolver on networks that block external UDP DNS.
+    if (lower === "localhost" || lower === "doh") continue;
     if (SINGLE_LINE_CONTROL_REGEX.test(entry)) continue;
     if (!valid.includes(entry)) valid.push(entry);
   }
