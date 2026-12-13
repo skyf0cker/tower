@@ -66,7 +66,11 @@ npm run dev
 | `npm run typecheck` | 执行 `tsc --noEmit` 类型检查 |
 | `npm run build` | 执行 TypeScript 编译与生产构建（输出至 `dist/`） |
 | `npm run preview` | 生产构建并以 `wrangler dev` 本地预览 |
-| `npm run deploy` | 生产构建并部署至 Cloudflare Workers |
+| `npm run deploy:preflight` | 构建前校验 `wrangler.jsonc`（`name`、`main`、`DB`、`routes`）与远程 CF Access Secret 名称 |
+| `npm run deploy:predeploy` | 上传前校验 `.wrangler/deploy/config.json` 及构建产物仍包含 `main` 与 `DB` 绑定 |
+| `npm run deploy:verify` | 部署后复验远程 Secret、可选 Versions API 绑定以及 `/api/bootstrap`、`/sub/*`、`/mcp` 探测 |
+| `npm run deploy` | 按序执行 `deploy:preflight` → `build` → `deploy:predeploy` → `wrangler deploy` → `deploy:verify` |
+| `npm run test` | 运行单元测试套件（`tests/client-global-config.test.ts` 与 `tests/deploy-guardrails.test.mjs`） |
 | `npm run db:migrate:local` | 对本地 D1 执行 `migrations/` 数据库迁移 |
 | `npm run db:migrate:remote` | 对远程生产 D1 执行 `migrations/` 数据库迁移 |
 
@@ -88,11 +92,15 @@ npm run db:migrate:remote
 打开你的本地 `wrangler.jsonc`：
 - 将 `d1_databases[0].database_id` 替换为上一步创建的真实 UUID；
 - 取消注释 `routes` 并填入你的自定义域名（如 `tower.example.com`），模板默认已设置 `"workers_dev": false` 关闭预览子域暴露；
-- 执行构建与部署：
+- 保持 `"keep_vars": true`，防止部署时清理已有变量；
+- **首次冷启动部署**（尚未向 Cloudflare 写入 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD` 前）需显式设置 `ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1`：
 
 ```bash
-npm run deploy
+# 仅用于首次初始化部署（允许暂缺 CF Access Secrets 并输出提示警告）
+ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1 npm run deploy
 ```
+
+> 完成初始部署并配置好 Secrets 后，日常发布请直接运行 `npm run deploy`，脚本会自动执行严格的前置检查、产物检查与部署后验证。
 
 ### 2. 配置 Cloudflare Access 零信任鉴权
 
@@ -102,7 +110,7 @@ npm run deploy
    - **Application domain**：填写 `tower.example.com`（保护控制台与 `/api/*`），Policy Action 设为 **Allow**（配置邮箱 OTP 或 GitHub 等登录方式）。
 2. **为订阅拉取放行 Bypass 规则**：
    - 新增独立 Application（或子路径规则）覆盖 `tower.example.com/sub/*` 与 `tower.example.com/r/*`，Policy Action 选 **Bypass**（Include: Everyone），确保 Surge / Stash 定时更新无需网页登录，直接由 Worker 校验订阅 Token 与 HMAC 签名。
-3. **写入 Worker 鉴权 Secrets**：
+3. **写入 Worker 鉴权 Secrets 并执行部署后验收**：
 
 ```bash
 # 填写 Zero Trust Team 名称（如 myteam 或 https://myteam.cloudflareaccess.com）
@@ -110,7 +118,30 @@ npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 
 # 填写步骤 1 中生成的 Application Audience (AUD) Tag
 npx wrangler secret put CF_ACCESS_AUD
+
+# 严格验证远程 Secrets、绑定与公网三路径探测（不要携带 ALLOW_INITIAL_UNCONFIGURED_DEPLOY）
+npm run deploy:verify
 ```
+
+### 3. 生产部署与故障恢复手册（Production Deploy & Recovery Runbook）
+
+1. **标准生产部署（`npm run deploy`）**：
+   - 自动串联 `deploy:preflight`（校验 `wrangler.jsonc` 与远程 Secret 名称）→ `build` → `deploy:predeploy`（校验 `.wrangler/deploy/config.json` 与产物内 `main` / `DB` 绑定）→ `wrangler deploy` → `deploy:verify`（复验 Secret 与 `/api/bootstrap`、`/sub/__tower_deploy_probe__`、`POST /mcp` 三路径探测）。
+   - 若同时配置了 `CLOUDFLARE_API_TOKEN` 与 `CLOUDFLARE_ACCOUNT_ID`，`deploy:verify` 还会调用 Cloudflare Versions API 检查最新版本的 `resources.bindings`；若配置了 `CF_ACCESS_CLIENT_ID` 与 `CF_ACCESS_CLIENT_SECRET`，则以 Service Token 验证 `/api/bootstrap` 返回 `200`。
+2. **首次初始化（Bootstrap）流程**：
+   - `ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1 npm run deploy` → 执行 `npx wrangler secret put CF_ACCESS_TEAM_DOMAIN` 与 `npx wrangler secret put CF_ACCESS_AUD` → 执行 `npm run deploy:verify` 完成严格验收。
+3. **使用 Versions API 审计线上版本绑定（避免 10 条截断陷阱）**：
+   - 切勿仅依赖 `wrangler deployments list` 或 `wrangler versions list` 排查历史版本（这两个命令默认截断仅显示最近 10 条记录）。
+   - 请直接请求 Cloudflare Versions API 检查 `resources.bindings` 中是否包含 `DB`（`type: "d1"`）与 `CF_ACCESS_TEAM_DOMAIN`、`CF_ACCESS_AUD`（`type: "secret_text"`）：
+
+   ```bash
+   curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+     "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/tower/versions?per_page=50"
+   ```
+
+   - 若因空绑定构建误部署导致 `DB` 或 `CF_ACCESS_*` 丢失，请先核对本地 `wrangler.jsonc`，重新写入 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD` Secrets，再执行 `npm run deploy` 与 `npm run deploy:verify`。
+4. **严禁在缺少绑定配置时开启 Cloudflare Git 自动构建**：
+   - 由于 `wrangler.jsonc` 已被 `.gitignore` 忽略，在 Cloudflare Dashboard 开启 Git 自动构建部署可能生成仅含静态资源的空绑定版本（`bindings=[]`），从而静默清空 `DB` 绑定与所有 Worker Secrets。除非显式提供完整非敏感部署配置，否则请勿开启 Git / Dashboard 自动部署。
 
 ## 订阅下发与规则集端点
 
@@ -183,6 +214,7 @@ npx wrangler secret put MCP_API_TOKEN
 - **技术栈**：Cloudflare Workers · Cloudflare D1 · Cron Triggers · `cloudflare:sockets` · Hono · `@reclaimprotocol/tls` · `yaml` · React 19 · TypeScript · Vite 6
 - **目录结构**：
   - `wrangler.example.jsonc`：开源模板配置（复制为 `wrangler.jsonc` 后使用，后者已被 `.gitignore` 忽略）
+  - `scripts/`：零依赖部署前校验（`check-deploy-preflight.mjs`）与部署后验收（`verify-deploy.mjs`）守卫脚本
   - `migrations/`：D1 数据库结构迁移脚本（`0001_init.sql`、`0002_add_fetch_proxy.sql`）
   - `src/client/`：React 19 管理控制台（`views/` 包含五大核心管理视图）
   - `src/shared/`：前后端共享类型、策略组正则匹配与纯 TS `SHA-256` / `HMAC-SHA256` 实现

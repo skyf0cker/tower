@@ -66,7 +66,11 @@ npm run dev
 | `npm run typecheck` | Run TypeScript type checking (`tsc --noEmit`) |
 | `npm run build` | Build worker & client production bundles into `dist/` |
 | `npm run preview` | Build production assets and preview locally with `wrangler dev` |
-| `npm run deploy` | Build and deploy to Cloudflare Workers |
+| `npm run deploy:preflight` | Validate `wrangler.jsonc` (`name`, `main`, `DB`, `routes`) and required CF Access secret names before build |
+| `npm run deploy:predeploy` | Verify `.wrangler/deploy/config.json` / built Worker artifact retains `main` and `DB` binding before upload |
+| `npm run deploy:verify` | Re-verify remote secrets, optional Versions API bindings, and `/api/bootstrap`, `/sub/*`, `/mcp` smoke probes |
+| `npm run deploy` | Run `deploy:preflight` → `build` → `deploy:predeploy` → `wrangler deploy` → `deploy:verify` |
+| `npm run test` | Run unit test suites (`tests/client-global-config.test.ts` and `tests/deploy-guardrails.test.mjs`) |
 | `npm run db:migrate:local` | Apply `migrations/` SQL schema changes to local D1 |
 | `npm run db:migrate:remote` | Apply `migrations/` SQL schema changes to remote production D1 |
 
@@ -88,11 +92,15 @@ npm run db:migrate:remote
 Edit your local `wrangler.jsonc`:
 - Replace `d1_databases[0].database_id` with your real D1 UUID;
 - Uncomment `routes` and set your custom domain (e.g., `tower.example.com`), keeping `"workers_dev": false` so the default `*.workers.dev` subdomain stays disabled;
-- Build and deploy:
+- Keep `"keep_vars": true` enabled so Wrangler does not prune dashboard-managed variables;
+- For a **first-time deploy** (before `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` exist remotely), use `ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1`:
 
 ```bash
-npm run deploy
+# First-time bootstrap only (allows missing CF Access secrets with a warning)
+ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1 npm run deploy
 ```
+
+> Subsequent deploys must use plain `npm run deploy`, which enforces strict preflight, predeploy, and post-deploy verification and refuses to proceed if `DB` or `CF_ACCESS_*` secrets are missing.
 
 ### 2. Enable Cloudflare Access Zero Trust Authentication
 
@@ -102,7 +110,7 @@ On public hostnames without Access configured, `/api/*` fails closed with `403 U
    - Set **Application domain** to `tower.example.com` (protects the dashboard UI and `/api/*`), with Policy Action set to **Allow** (e.g., email OTP or GitHub identity).
 2. **Add Bypass rules for client subscription endpoints**:
    - Create a separate application (or path-scoped rule) covering `tower.example.com/sub/*` and `tower.example.com/r/*` with Policy Action set to **Bypass** (Include: Everyone) so Surge/Stash clients can fetch updates directly while the Worker validates the subscription token and HMAC signature.
-3. **Set Worker secrets for JWT verification**:
+3. **Set Worker secrets for JWT verification and re-verify**:
 
 ```bash
 # Your Zero Trust Team domain (e.g., myteam or https://myteam.cloudflareaccess.com)
@@ -110,7 +118,30 @@ npx wrangler secret put CF_ACCESS_TEAM_DOMAIN
 
 # Application Audience (AUD) Tag from Step 1
 npx wrangler secret put CF_ACCESS_AUD
+
+# Confirm secrets, bindings, and public routes are healthy (without ALLOW_INITIAL_UNCONFIGURED_DEPLOY)
+npm run deploy:verify
 ```
+
+### 3. Production Deploy & Recovery Runbook
+
+1. **Standard Deploy (`npm run deploy`)**:
+   - Executes `deploy:preflight` (validates `wrangler.jsonc` & remote secret names) → `build` → `deploy:predeploy` (validates `.wrangler/deploy/config.json` and emitted Worker `main` + `DB` binding) → `wrangler deploy` → `deploy:verify` (re-checks secrets + 3-path smoke probes on `/api/bootstrap`, `/sub/__tower_deploy_probe__`, and `POST /mcp`).
+   - Optionally export `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to also audit `resources.bindings` via the Cloudflare Versions API during `deploy:verify`, and `CF_ACCESS_CLIENT_ID` / `CF_ACCESS_CLIENT_SECRET` if testing `/api/bootstrap` with a Cloudflare Access Service Token (`200`).
+2. **First-Time Bootstrap**:
+   - Run `ALLOW_INITIAL_UNCONFIGURED_DEPLOY=1 npm run deploy` → run `npx wrangler secret put CF_ACCESS_TEAM_DOMAIN` and `npx wrangler secret put CF_ACCESS_AUD` → run `npm run deploy:verify`.
+3. **Auditing Deployed Version Bindings (Versions API vs. Truncated Wrangler Lists)**:
+   - Do **not** rely solely on `wrangler deployments list` or `wrangler versions list`, which truncate output to the latest 10 entries.
+   - Query the Cloudflare Versions API directly to inspect `resources.bindings` (`DB` of type `d1`, and `CF_ACCESS_TEAM_DOMAIN` / `CF_ACCESS_AUD` of type `secret_text`):
+
+   ```bash
+   curl -sS -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+     "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/workers/scripts/tower/versions?per_page=50"
+   ```
+
+   - If an accidental empty-binding deploy wiped `DB` or `CF_ACCESS_*` secrets, restore `wrangler.jsonc`, re-run `npx wrangler secret put CF_ACCESS_TEAM_DOMAIN` and `npx wrangler secret put CF_ACCESS_AUD`, then run `npm run deploy` and `npm run deploy:verify`.
+4. **Never Enable Cloudflare Git Auto-Builds Without Binding Config**:
+   - Because `wrangler.jsonc` is gitignored, Cloudflare Workers Git / Dashboard auto-deploys from the repo can produce an assets-only / empty-binding version (`bindings=[]`) that silently wipes the `DB` D1 binding and Worker secrets (`CF_ACCESS_*`). Keep Git auto-builds disabled unless a complete non-sensitive deploy config is explicitly provided.
 
 ## Subscription & Rule-Set Endpoints
 
@@ -183,6 +214,7 @@ If Cloudflare Access protects the domain, allow `/mcp` using either option:
 - **Tech Stack**: Cloudflare Workers · Cloudflare D1 · Cron Triggers · `cloudflare:sockets` · Hono · `@reclaimprotocol/tls` · `yaml` · React 19 · TypeScript · Vite 6
 - **Project Structure**:
   - `wrangler.example.jsonc` — Open-source Wrangler template (copy to gitignored `wrangler.jsonc` before running or deploying)
+  - `scripts/` — Zero-dependency deploy preflight (`check-deploy-preflight.mjs`) and post-deploy verification (`verify-deploy.mjs`) guardrails
   - `migrations/` — D1 SQLite schema migrations (`0001_init.sql`, `0002_add_fetch_proxy.sql`)
   - `src/client/` — React 19 dashboard (`views/` contains the five main control-plane views)
   - `src/shared/` — Shared types, policy group regex matcher, and pure TypeScript `SHA-256` / `HMAC-SHA256` implementation
