@@ -1,10 +1,14 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
+  // WARNING: Do NOT enable Cloudflare Git / Dashboard auto-deploys without your gitignored wrangler.jsonc.
+  // An assets-only / empty-binding deploy (bindings=[]) will wipe the DB binding and Worker secrets!
+  // Always deploy locally via `npm run deploy`, which runs preflight + predeploy + post-deploy verification.
   "name": "tower",
   "main": "./src/worker/index.ts",
   "compatibility_date": "2025-10-01",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
+  "keep_vars": true,
   // Bind your own custom domain after deploying:
   // "routes": [
   //   {

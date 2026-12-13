@@ -8,11 +8,14 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "preview": "npm run build && wrangler dev",
-    "deploy": "npm run build && wrangler deploy",
+    "deploy:preflight": "node scripts/check-deploy-preflight.mjs --phase prebuild",
+    "deploy:predeploy": "node scripts/check-deploy-preflight.mjs --phase predeploy",
+    "deploy:verify": "node scripts/verify-deploy.mjs",
+    "deploy": "npm run deploy:preflight && npm run build && npm run deploy:predeploy && wrangler deploy && npm run deploy:verify",
     "db:migrate:local": "wrangler d1 migrations apply tower-db --local",
     "db:migrate:remote": "wrangler d1 migrations apply tower-db --remote",
     "typecheck": "tsc --noEmit",
-    "test": "esbuild tests/client-global-config.test.ts --bundle --platform=node --format=esm --packages=external --alias:cloudflare:sockets=./tests/cloudflare-sockets-stub.ts --outfile=dist/.test-bundle.mjs && node --test dist/.test-bundle.mjs"
+    "test": "esbuild tests/client-global-config.test.ts --bundle --platform=node --format=esm --packages=external --alias:cloudflare:sockets=./tests/cloudflare-sockets-stub.ts --outfile=dist/.test-bundle.mjs && node --test dist/.test-bundle.mjs tests/deploy-guardrails.test.mjs"
   },
   "dependencies": {
     "@reclaimprotocol/tls": "^0.1.5",
